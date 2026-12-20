@@ -1,0 +1,323 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Label-resolving AArch64 assembler with forward/backward branch patching
+//! and symbol/section relocation records.
+
+use crate::encode::{encode_inst, push_u32_le, read_u32_le, write_u32_le};
+use crate::inst::{Cond, Inst, MemAddr, Reg, Width, LR};
+
+/// Handle to a local code label.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Label {
+    pub id: usize,
+}
+
+/// Kind of local label patch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatchKind {
+    /// `B` or `BL` (`imm26`, scaled by 4 bytes).
+    Branch26,
+    /// `B.cond`, `CBZ`, or `CBNZ` (`imm19`, scaled by 4 bytes).
+    Branch19,
+    /// `ADR` (`imm21`, unscaled byte offset).
+    Adr21,
+}
+
+#[derive(Clone, Copy)]
+struct LabelPatch {
+    offset: usize,
+    label: usize,
+    kind: PatchKind,
+}
+
+/// Kind of external/section relocation emitted for linking.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RelocKind {
+    /// `ADRP` (`imm21` page delta: `(page(target) - page(pc)) >> 12`).
+    Adrp,
+    /// `ADD` immediate (`imm12` low 12 bits of target address).
+    AddPageOff,
+    /// `LDR X` unsigned scaled immediate (`imm12 = (target & 0xFFF) >> 3`).
+    LdrPageOff64,
+    /// `B` / `BL` (`imm26 = (target - pc) >> 2`).
+    Branch26,
+}
+
+/// Target of a link relocation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RelocTarget {
+    /// Entry `index` in `__DATA_CONST,__got`.
+    Got { index: usize },
+    /// Byte `offset` inside `__TEXT,__const`.
+    Rodata { offset: usize },
+    /// Byte `offset` inside `__DATA,__data`.
+    Data { offset: usize },
+    /// Byte `offset` inside `__TEXT,__text`.
+    Text { offset: usize },
+}
+
+/// Relocation record emitted by `Assembler`.
+#[derive(Clone, Copy)]
+pub struct Relocation {
+    pub offset: usize,
+    pub kind: RelocKind,
+    pub target: RelocTarget,
+}
+
+/// Accumulates encoded AArch64 machine code, patches local labels, and records relocations.
+#[derive(Drop)]
+pub struct Assembler {
+    bytes: Vec<u8>,
+    labels: Vec<Option<usize>>,
+    patches: Vec<LabelPatch>,
+    relocs: Vec<Relocation>,
+}
+
+impl Assembler {
+    pub fn new() -> Assembler {
+        Assembler {
+            bytes: Vec::new(),
+            labels: Vec::new(),
+            patches: Vec::new(),
+            relocs: Vec::new(),
+        }
+    }
+
+    /// Current byte offset from the start of `__text`.
+    pub fn offset(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Allocate a new unbound local label.
+    pub fn new_label(&mut self) -> Label {
+        let id = self.labels.len();
+        self.labels.push(None);
+        Label { id }
+    }
+
+    /// Bind `label` to the current byte offset and patch all forward references to it.
+    pub fn bind(&mut self, label: Label) {
+        let pos = self.bytes.len();
+        self.labels[label.id] = Some(pos);
+        let mut i = 0;
+        while i < self.patches.len() {
+            let p = self.patches[i];
+            if p.label == label.id {
+                patch_local(&mut self.bytes, p.offset, pos, p.kind);
+            }
+            i += 1;
+        }
+    }
+
+    /// Create and immediately bind a new label at the current byte offset.
+    pub fn label_here(&mut self) -> Label {
+        let lbl = self.new_label();
+        self.bind(lbl);
+        lbl
+    }
+
+    /// Emit a single encoded instruction.
+    pub fn emit(&mut self, inst: Inst) {
+        push_u32_le(&mut self.bytes, encode_inst(inst));
+    }
+
+    /// Emit a 64-bit immediate into `rd` using `MOVZ` followed by `MOVK` only for non-zero halfwords.
+    pub fn mov_imm64(&mut self, rd: Reg, value: u64) {
+        let h0 = (value & 0xFFFF) as u16;
+        let h1 = ((value >> 16) & 0xFFFF) as u16;
+        let h2 = ((value >> 32) & 0xFFFF) as u16;
+        let h3 = ((value >> 48) & 0xFFFF) as u16;
+        self.emit(Inst::MovZ { width: Width::W64, rd, imm16: h0, hw: 0 });
+        if h1 != 0 {
+            self.emit(Inst::MovK { width: Width::W64, rd, imm16: h1, hw: 1 });
+        }
+        if h2 != 0 {
+            self.emit(Inst::MovK { width: Width::W64, rd, imm16: h2, hw: 2 });
+        }
+        if h3 != 0 {
+            self.emit(Inst::MovK { width: Width::W64, rd, imm16: h3, hw: 3 });
+        }
+    }
+
+    /// Emit `B label`.
+    pub fn b_label(&mut self, label: Label) {
+        let off = self.bytes.len();
+        self.emit(Inst::B { imm26: 0 });
+        self.record_or_patch(off, label, PatchKind::Branch26);
+    }
+
+    /// Emit `BL label`.
+    pub fn bl_label(&mut self, label: Label) {
+        let off = self.bytes.len();
+        self.emit(Inst::Bl { imm26: 0 });
+        self.record_or_patch(off, label, PatchKind::Branch26);
+    }
+
+    /// Emit `B.cond label`.
+    pub fn b_cond_label(&mut self, cond: Cond, label: Label) {
+        let off = self.bytes.len();
+        self.emit(Inst::BCond { cond, imm19: 0 });
+        self.record_or_patch(off, label, PatchKind::Branch19);
+    }
+
+    /// Emit `CBZ rt, label`.
+    pub fn cbz_label(&mut self, width: Width, rt: Reg, label: Label) {
+        let off = self.bytes.len();
+        self.emit(Inst::Cbz { width, rt, imm19: 0 });
+        self.record_or_patch(off, label, PatchKind::Branch19);
+    }
+
+    /// Emit `CBNZ rt, label`.
+    pub fn cbnz_label(&mut self, width: Width, rt: Reg, label: Label) {
+        let off = self.bytes.len();
+        self.emit(Inst::Cbnz { width, rt, imm19: 0 });
+        self.record_or_patch(off, label, PatchKind::Branch19);
+    }
+
+    /// Emit `ADR rd, label`.
+    pub fn adr_label(&mut self, rd: Reg, label: Label) {
+        let off = self.bytes.len();
+        self.emit(Inst::Adr { rd, imm21: 0 });
+        self.record_or_patch(off, label, PatchKind::Adr21);
+    }
+
+    /// Emit `ADRP rd, target` + `LDR rd, [rd, target@PAGEOFF]` + `BLR rd` to call an imported symbol via `__got`.
+    pub fn call_import(&mut self, scratch: Reg, import_index: usize) {
+        let adrp_off = self.bytes.len();
+        self.emit(Inst::Adrp { rd: scratch, imm21: 0 });
+        self.relocs.push(Relocation {
+            offset: adrp_off,
+            kind: RelocKind::Adrp,
+            target: RelocTarget::Got { index: import_index },
+        });
+        let ldr_off = self.bytes.len();
+        self.emit(Inst::Ldr {
+            width: Width::W64,
+            rt: scratch,
+            addr: MemAddr::UnsignedOffset { base: scratch, offset: 0 },
+        });
+        self.relocs.push(Relocation {
+            offset: ldr_off,
+            kind: RelocKind::LdrPageOff64,
+            target: RelocTarget::Got { index: import_index },
+        });
+        self.emit(Inst::Blr { rn: scratch });
+    }
+
+    /// Emit `ADRP rd, rodata+rodata_offset` + `ADD rd, rd, (rodata+rodata_offset)@PAGEOFF`.
+    pub fn load_rodata_addr(&mut self, rd: Reg, rodata_offset: usize) {
+        let adrp_off = self.bytes.len();
+        self.emit(Inst::Adrp { rd, imm21: 0 });
+        self.relocs.push(Relocation {
+            offset: adrp_off,
+            kind: RelocKind::Adrp,
+            target: RelocTarget::Rodata { offset: rodata_offset },
+        });
+        let add_off = self.bytes.len();
+        self.emit(Inst::AddImm {
+            width: Width::W64,
+            rd,
+            rn: rd,
+            imm12: 0,
+            shift12: false,
+        });
+        self.relocs.push(Relocation {
+            offset: add_off,
+            kind: RelocKind::AddPageOff,
+            target: RelocTarget::Rodata { offset: rodata_offset },
+        });
+    }
+
+    /// Emit `ADRP rd, data+data_offset` + `ADD rd, rd, (data+data_offset)@PAGEOFF`.
+    pub fn load_data_addr(&mut self, rd: Reg, data_offset: usize) {
+        let adrp_off = self.bytes.len();
+        self.emit(Inst::Adrp { rd, imm21: 0 });
+        self.relocs.push(Relocation {
+            offset: adrp_off,
+            kind: RelocKind::Adrp,
+            target: RelocTarget::Data { offset: data_offset },
+        });
+        let add_off = self.bytes.len();
+        self.emit(Inst::AddImm {
+            width: Width::W64,
+            rd,
+            rn: rd,
+            imm12: 0,
+            shift12: false,
+        });
+        self.relocs.push(Relocation {
+            offset: add_off,
+            kind: RelocKind::AddPageOff,
+            target: RelocTarget::Data { offset: data_offset },
+        });
+    }
+
+    /// Emit `BL` with an explicit `Branch26` relocation to a `__text` offset.
+    pub fn bl_text_reloc(&mut self, text_offset: usize) {
+        let off = self.bytes.len();
+        self.emit(Inst::Bl { imm26: 0 });
+        self.relocs.push(Relocation {
+            offset: off,
+            kind: RelocKind::Branch26,
+            target: RelocTarget::Text { offset: text_offset },
+        });
+    }
+
+    /// Emit `RET` (returns via `LR`/`X30`).
+    pub fn ret(&mut self) {
+        self.emit(Inst::Ret { rn: LR });
+    }
+
+    /// Check that all labels have been bound; returns `Err(label_id)` for the first unbound label.
+    pub fn check_labels(&self) -> Result<(), usize> {
+        let mut i = 0;
+        while i < self.labels.len() {
+            if self.labels[i].is_none() {
+                return Err(i);
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Consume the assembler, returning `(code_bytes, relocations)`.
+    pub fn finish(self) -> Result<(Vec<u8>, Vec<Relocation>), usize> {
+        self.check_labels()?;
+        Ok((self.bytes, self.relocs))
+    }
+
+    fn record_or_patch(&mut self, off: usize, label: Label, kind: PatchKind) {
+        if let Some(target) = self.labels[label.id] {
+            patch_local(&mut self.bytes, off, target, kind);
+        } else {
+            self.patches.push(LabelPatch {
+                offset: off,
+                label: label.id,
+                kind,
+            });
+        }
+    }
+}
+
+fn patch_local(buf: &mut [u8], patch_off: usize, target_off: usize, kind: PatchKind) {
+    let delta_bytes = (target_off as i64) - (patch_off as i64);
+    let orig = read_u32_le(buf, patch_off);
+    let patched = match kind {
+        PatchKind::Branch26 => {
+            let imm26 = ((delta_bytes >> 2) as i32 as u32) & 0x03FF_FFFF;
+            (orig & 0xFC00_0000) | imm26
+        }
+        PatchKind::Branch19 => {
+            let imm19 = ((delta_bytes >> 2) as i32 as u32) & 0x0007_FFFF;
+            (orig & 0xFF00_001F) | (imm19 << 5)
+        }
+        PatchKind::Adr21 => {
+            let raw = (delta_bytes as i32 as u32) & 0x001F_FFFF;
+            let immlo = raw & 3;
+            let immhi = (raw >> 2) & 0x0007_FFFF;
+            (orig & 0x9F00_001F) | (immlo << 29) | (immhi << 5)
+        }
+    };
+    write_u32_le(buf, patch_off, patched);
+}

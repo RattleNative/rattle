@@ -1,0 +1,279 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! AArch64 register, condition, addressing-mode, and instruction model.
+
+/// General-purpose register (0..=30, or 31 for SP/XZR depending on instruction).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Reg {
+    pub n: u8,
+}
+
+impl Reg {
+    pub fn index(self) -> u32 {
+        (self.n & 31) as u32
+    }
+}
+
+pub const X0: Reg = Reg { n: 0 };
+pub const X1: Reg = Reg { n: 1 };
+pub const X2: Reg = Reg { n: 2 };
+pub const X3: Reg = Reg { n: 3 };
+pub const X4: Reg = Reg { n: 4 };
+pub const X5: Reg = Reg { n: 5 };
+pub const X6: Reg = Reg { n: 6 };
+pub const X7: Reg = Reg { n: 7 };
+pub const X8: Reg = Reg { n: 8 };
+pub const X9: Reg = Reg { n: 9 };
+pub const X10: Reg = Reg { n: 10 };
+pub const X11: Reg = Reg { n: 11 };
+pub const X12: Reg = Reg { n: 12 };
+pub const X13: Reg = Reg { n: 13 };
+pub const X14: Reg = Reg { n: 14 };
+pub const X15: Reg = Reg { n: 15 };
+pub const X16: Reg = Reg { n: 16 };
+pub const X17: Reg = Reg { n: 17 };
+pub const X18: Reg = Reg { n: 18 };
+pub const X19: Reg = Reg { n: 19 };
+pub const X20: Reg = Reg { n: 20 };
+pub const X21: Reg = Reg { n: 21 };
+pub const X22: Reg = Reg { n: 22 };
+pub const X23: Reg = Reg { n: 23 };
+pub const X24: Reg = Reg { n: 24 };
+pub const X25: Reg = Reg { n: 25 };
+pub const X26: Reg = Reg { n: 26 };
+pub const X27: Reg = Reg { n: 27 };
+pub const X28: Reg = Reg { n: 28 };
+pub const X29: Reg = Reg { n: 29 };
+pub const X30: Reg = Reg { n: 30 };
+/// Frame pointer alias for X29.
+pub const FP: Reg = Reg { n: 29 };
+/// Link register alias for X30.
+pub const LR: Reg = Reg { n: 30 };
+/// Stack pointer encoding (register 31).
+pub const SP: Reg = Reg { n: 31 };
+/// Zero register encoding (register 31).
+pub const XZR: Reg = Reg { n: 31 };
+
+/// Double-precision floating-point register (D0..=D31).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DReg {
+    pub n: u8,
+}
+
+impl DReg {
+    pub fn index(self) -> u32 {
+        (self.n & 31) as u32
+    }
+}
+
+pub const D0: DReg = DReg { n: 0 };
+pub const D1: DReg = DReg { n: 1 };
+pub const D2: DReg = DReg { n: 2 };
+pub const D3: DReg = DReg { n: 3 };
+pub const D4: DReg = DReg { n: 4 };
+pub const D5: DReg = DReg { n: 5 };
+pub const D6: DReg = DReg { n: 6 };
+pub const D7: DReg = DReg { n: 7 };
+
+/// Operand width for integer instructions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Width {
+    W32,
+    W64,
+}
+
+impl Width {
+    pub fn sf(self) -> u32 {
+        match self {
+            Width::W32 => 0,
+            Width::W64 => 1,
+        }
+    }
+}
+
+/// Condition codes for `B.cond` and `CSEL`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Cond {
+    Eq,
+    Ne,
+    Cs,
+    Cc,
+    Mi,
+    Pl,
+    Vs,
+    Vc,
+    Hi,
+    Ls,
+    Ge,
+    Lt,
+    Gt,
+    Le,
+    Al,
+}
+
+impl Cond {
+    pub fn code(self) -> u32 {
+        match self {
+            Cond::Eq => 0,
+            Cond::Ne => 1,
+            Cond::Cs => 2,
+            Cond::Cc => 3,
+            Cond::Mi => 4,
+            Cond::Pl => 5,
+            Cond::Vs => 6,
+            Cond::Vc => 7,
+            Cond::Hi => 8,
+            Cond::Ls => 9,
+            Cond::Ge => 10,
+            Cond::Lt => 11,
+            Cond::Gt => 12,
+            Cond::Le => 13,
+            Cond::Al => 14,
+        }
+    }
+}
+
+/// Barrel shift type for shifted-register ALU instructions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Shift {
+    Lsl,
+    Lsr,
+    Asr,
+}
+
+impl Shift {
+    pub fn code(self) -> u32 {
+        match self {
+            Shift::Lsl => 0,
+            Shift::Lsr => 1,
+            Shift::Asr => 2,
+        }
+    }
+}
+
+/// Addressing mode for single-register load/store instructions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MemAddr {
+    /// Unsigned scaled immediate offset: `[base, #offset]` (offset must be multiple of access size).
+    UnsignedOffset { base: Reg, offset: u32 },
+    /// Unscaled signed 9-bit byte offset: `[base, #offset]` (`-256..=255`).
+    Unscaled { base: Reg, offset: i16 },
+    /// Pre-indexed signed 9-bit byte offset: `[base, #offset]!` (`-256..=255`).
+    PreIndex { base: Reg, offset: i16 },
+    /// Post-indexed signed 9-bit byte offset: `[base], #offset` (`-256..=255`).
+    PostIndex { base: Reg, offset: i16 },
+}
+
+/// Addressing mode for `LDP`/`STP` pair load/store instructions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PairMode {
+    /// Signed offset: `[base, #offset]`.
+    SignedOffset,
+    /// Pre-indexed: `[base, #offset]!`.
+    PreIndex,
+    /// Post-indexed: `[base], #offset`.
+    PostIndex,
+}
+
+/// Supported AArch64 instructions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Inst {
+    // Move / address generation
+    MovZ { width: Width, rd: Reg, imm16: u16, hw: u8 },
+    MovN { width: Width, rd: Reg, imm16: u16, hw: u8 },
+    MovK { width: Width, rd: Reg, imm16: u16, hw: u8 },
+    MovReg { width: Width, rd: Reg, rm: Reg },
+    MovSp { width: Width, rd: Reg, rn: Reg },
+    Adr { rd: Reg, imm21: i32 },
+    Adrp { rd: Reg, imm21: i32 },
+
+    // Arithmetic / logic (immediate)
+    AddImm { width: Width, rd: Reg, rn: Reg, imm12: u16, shift12: bool },
+    AddsImm { width: Width, rd: Reg, rn: Reg, imm12: u16, shift12: bool },
+    SubImm { width: Width, rd: Reg, rn: Reg, imm12: u16, shift12: bool },
+    SubsImm { width: Width, rd: Reg, rn: Reg, imm12: u16, shift12: bool },
+
+    // Arithmetic / logic (shifted register)
+    AddReg { width: Width, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u8 },
+    AddsReg { width: Width, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u8 },
+    SubReg { width: Width, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u8 },
+    SubsReg { width: Width, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u8 },
+    AndReg { width: Width, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u8 },
+    OrrReg { width: Width, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u8 },
+    EorReg { width: Width, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u8 },
+    AndsReg { width: Width, rd: Reg, rn: Reg, rm: Reg, shift: Shift, amount: u8 },
+
+    // Aliases / comparisons / conditional select
+    CmpReg { width: Width, rn: Reg, rm: Reg },
+    CmpImm { width: Width, rn: Reg, imm12: u16, shift12: bool },
+    CmnReg { width: Width, rn: Reg, rm: Reg },
+    CmnImm { width: Width, rn: Reg, imm12: u16, shift12: bool },
+    TstReg { width: Width, rn: Reg, rm: Reg },
+    Neg { width: Width, rd: Reg, rm: Reg },
+    Mvn { width: Width, rd: Reg, rm: Reg },
+    Csel { width: Width, rd: Reg, rn: Reg, rm: Reg, cond: Cond },
+
+    // Shifts & bitfield moves
+    Ubfm { width: Width, rd: Reg, rn: Reg, immr: u8, imms: u8 },
+    Sbfm { width: Width, rd: Reg, rn: Reg, immr: u8, imms: u8 },
+    LslImm { width: Width, rd: Reg, rn: Reg, shift: u8 },
+    LsrImm { width: Width, rd: Reg, rn: Reg, shift: u8 },
+    AsrImm { width: Width, rd: Reg, rn: Reg, shift: u8 },
+    LslReg { width: Width, rd: Reg, rn: Reg, rm: Reg },
+    LsrReg { width: Width, rd: Reg, rn: Reg, rm: Reg },
+    AsrReg { width: Width, rd: Reg, rn: Reg, rm: Reg },
+
+    // Multiply / divide
+    Mul { width: Width, rd: Reg, rn: Reg, rm: Reg },
+    Madd { width: Width, rd: Reg, rn: Reg, rm: Reg, ra: Reg },
+    Msub { width: Width, rd: Reg, rn: Reg, rm: Reg, ra: Reg },
+    Udiv { width: Width, rd: Reg, rn: Reg, rm: Reg },
+    Sdiv { width: Width, rd: Reg, rn: Reg, rm: Reg },
+
+    // Sign / zero extend
+    Sxtb { width: Width, rd: Reg, rn: Reg },
+    Sxth { width: Width, rd: Reg, rn: Reg },
+    Sxtw { rd: Reg, rn: Reg },
+    Uxtb { rd: Reg, rn: Reg },
+    Uxth { rd: Reg, rn: Reg },
+
+    // Memory loads / stores
+    Ldr { width: Width, rt: Reg, addr: MemAddr },
+    Str { width: Width, rt: Reg, addr: MemAddr },
+    Ldrb { rt: Reg, addr: MemAddr },
+    Strb { rt: Reg, addr: MemAddr },
+    Ldrh { rt: Reg, addr: MemAddr },
+    Strh { rt: Reg, addr: MemAddr },
+    Ldrsb { width: Width, rt: Reg, addr: MemAddr },
+    Ldrsh { width: Width, rt: Reg, addr: MemAddr },
+    Ldrsw { rt: Reg, addr: MemAddr },
+    Ldp { width: Width, rt1: Reg, rt2: Reg, base: Reg, offset: i16, mode: PairMode },
+    Stp { width: Width, rt1: Reg, rt2: Reg, base: Reg, offset: i16, mode: PairMode },
+
+    // Control flow & system
+    B { imm26: i32 },
+    Bl { imm26: i32 },
+    BCond { cond: Cond, imm19: i32 },
+    Cbz { width: Width, rt: Reg, imm19: i32 },
+    Cbnz { width: Width, rt: Reg, imm19: i32 },
+    Br { rn: Reg },
+    Blr { rn: Reg },
+    Ret { rn: Reg },
+    Brk { imm16: u16 },
+    Nop,
+    Dmb { option: u8 },
+
+    // Double-precision floating point (D0..=D31)
+    FmovReg { dd: DReg, dn: DReg },
+    FmovFromGpr { dd: DReg, rn: Reg },
+    FmovToGpr { rd: Reg, dn: DReg },
+    Fadd { dd: DReg, dn: DReg, dm: DReg },
+    Fsub { dd: DReg, dn: DReg, dm: DReg },
+    Fmul { dd: DReg, dn: DReg, dm: DReg },
+    Fdiv { dd: DReg, dn: DReg, dm: DReg },
+    Fcmp { dn: DReg, dm: DReg },
+    FcmpZero { dn: DReg },
+    Scvtf { dd: DReg, rn: Reg },
+    Fcvtzs { rd: Reg, dn: DReg },
+}

@@ -1,0 +1,19 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure-native AArch64 instruction encoder, label-resolving assembler,
+//! SHA-256, and standalone 64-bit ARM64 Mach-O executable emitter.
+
+#![targets("x86_64-linux")]
+
+pub mod assembler;
+pub mod encode;
+pub mod inst;
+pub mod macho;
+pub mod sha256;
+
+pub use assembler::{Assembler, Label, RelocKind, Relocation};
+pub use encode::{encode_inst, push_u32_le};
+pub use inst::{Cond, DReg, Inst, MemAddr, PairMode, Reg, Shift, Width};
+pub use macho::{MachoBuilder, MachoError};
+pub use sha256::sha256;

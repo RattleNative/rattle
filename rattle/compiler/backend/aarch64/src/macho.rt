@@ -1,0 +1,801 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure-native 64-bit `CPU_TYPE_ARM64` Mach-O executable emitter with
+//! 16 KiB segment alignment, `LC_DYLD_CHAINED_FIXUPS`, and embedded
+//! ad-hoc `LC_CODE_SIGNATURE` (SHA-256).
+
+use crate::assembler::{RelocKind, RelocTarget, Relocation};
+use crate::encode::{read_u32_le, write_u32_le};
+use crate::sha256::sha256;
+
+const PAGE_SIZE: usize = 0x4000;
+const BASE_VMADDR: u64 = 0x0000_0001_0000_0000;
+
+// Mach-O header constants
+const MH_MAGIC_64: u32 = 0xFEED_FACF;
+const CPU_TYPE_ARM64: u32 = 0x0100_000C;
+const CPU_SUBTYPE_ARM64_ALL: u32 = 0;
+const MH_EXECUTE: u32 = 2;
+const MH_NOUNDEFS: u32 = 0x1;
+const MH_DYLDLINK: u32 = 0x4;
+const MH_TWOLEVEL: u32 = 0x80;
+const MH_PIE: u32 = 0x0020_0000;
+
+// Load command constants
+const LC_SYMTAB: u32 = 0x02;
+const LC_DYSYMTAB: u32 = 0x0B;
+const LC_LOAD_DYLIB: u32 = 0x0C;
+const LC_LOAD_DYLINKER: u32 = 0x0E;
+const LC_SEGMENT_64: u32 = 0x19;
+const LC_UUID: u32 = 0x1B;
+const LC_CODE_SIGNATURE: u32 = 0x1D;
+const LC_SOURCE_VERSION: u32 = 0x2A;
+const LC_BUILD_VERSION: u32 = 0x32;
+const LC_MAIN: u32 = 0x8000_0028;
+const LC_DYLD_EXPORTS_TRIE: u32 = 0x8000_0033;
+const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
+
+// Segment / section constants
+const SG_READ_ONLY: u32 = 0x10;
+const S_REGULAR: u32 = 0x0;
+const S_NON_LAZY_SYMBOL_POINTERS: u32 = 0x6;
+const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
+const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
+
+// Chained fixups constants
+const DYLD_CHAINED_PTR_64: u16 = 2;
+const DYLD_CHAINED_PTR_START_NONE: u16 = 0xFFFF;
+const DYLD_CHAINED_IMPORT: u32 = 1;
+
+// Code signature constants (big-endian)
+const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xFADE_0CC0;
+const CSMAGIC_CODEDIRECTORY: u32 = 0xFADE_0C02;
+const CSSLOT_CODEDIRECTORY: u32 = 0;
+const CS_ADHOC: u32 = 0x0000_0002;
+const CS_LINKER_SIGNED: u32 = 0x0002_0000;
+const CS_HASHTYPE_SHA256: u8 = 2;
+const CS_EXECSEG_MAIN_BINARY: u64 = 1;
+
+/// Errors that can occur during Mach-O emission.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MachoError {
+    /// A relocation referenced an out-of-bounds GOT slot, rodata, data, or text offset.
+    InvalidRelocation,
+    /// Too many imports for a single `__DATA_CONST` segment layout.
+    TooManyImports,
+}
+
+fn align_up(value: usize, align: usize) -> usize {
+    let rem = value % align;
+    if rem == 0 {
+        value
+    } else {
+        value + (align - rem)
+    }
+}
+
+fn push_u16_le(buf: &mut Vec<u8>, v: u16) {
+    buf.push((v & 0xFF) as u8);
+    buf.push(((v >> 8) & 0xFF) as u8);
+}
+
+fn push_u32_le(buf: &mut Vec<u8>, v: u32) {
+    buf.push((v & 0xFF) as u8);
+    buf.push(((v >> 8) & 0xFF) as u8);
+    buf.push(((v >> 16) & 0xFF) as u8);
+    buf.push(((v >> 24) & 0xFF) as u8);
+}
+
+fn push_u64_le(buf: &mut Vec<u8>, v: u64) {
+    push_u32_le(buf, (v & 0xFFFF_FFFF) as u32);
+    push_u32_le(buf, ((v >> 32) & 0xFFFF_FFFF) as u32);
+}
+
+fn push_u32_be(buf: &mut Vec<u8>, v: u32) {
+    buf.push(((v >> 24) & 0xFF) as u8);
+    buf.push(((v >> 16) & 0xFF) as u8);
+    buf.push(((v >> 8) & 0xFF) as u8);
+    buf.push((v & 0xFF) as u8);
+}
+
+fn push_u64_be(buf: &mut Vec<u8>, v: u64) {
+    push_u32_be(buf, ((v >> 32) & 0xFFFF_FFFF) as u32);
+    push_u32_be(buf, (v & 0xFFFF_FFFF) as u32);
+}
+
+fn push_zeros(buf: &mut Vec<u8>, count: usize) {
+    let mut i = 0;
+    while i < count {
+        buf.push(0);
+        i += 1;
+    }
+}
+
+fn pad_to(buf: &mut Vec<u8>, target: usize) {
+    if buf.len() < target {
+        push_zeros(buf, target - buf.len());
+    }
+}
+
+fn push_name16(buf: &mut Vec<u8>, name: &[u8]) {
+    let mut i = 0;
+    while i < 16 {
+        if i < name.len() {
+            buf.push(name[i]);
+        } else {
+            buf.push(0);
+        }
+        i += 1;
+    }
+}
+
+fn push_cstr_padded8(buf: &mut Vec<u8>, s: &[u8]) {
+    let mut i = 0;
+    while i < s.len() {
+        buf.push(s[i]);
+        i += 1;
+    }
+    buf.push(0);
+    let total = s.len() + 1;
+    let padded = align_up(total, 8);
+    push_zeros(buf, padded - total);
+}
+
+fn push_seg_cmd(
+    buf: &mut Vec<u8>,
+    name: &[u8],
+    vmaddr: u64,
+    vmsize: u64,
+    fileoff: u64,
+    filesize: u64,
+    maxprot: u32,
+    initprot: u32,
+    nsects: u32,
+    flags: u32,
+) {
+    let cmdsize = 72u32 + nsects * 80u32;
+    push_u32_le(buf, LC_SEGMENT_64);
+    push_u32_le(buf, cmdsize);
+    push_name16(buf, name);
+    push_u64_le(buf, vmaddr);
+    push_u64_le(buf, vmsize);
+    push_u64_le(buf, fileoff);
+    push_u64_le(buf, filesize);
+    push_u32_le(buf, maxprot);
+    push_u32_le(buf, initprot);
+    push_u32_le(buf, nsects);
+    push_u32_le(buf, flags);
+}
+
+fn push_section64(
+    buf: &mut Vec<u8>,
+    sectname: &[u8],
+    segname: &[u8],
+    addr: u64,
+    size: u64,
+    offset: u32,
+    align_log2: u32,
+    flags: u32,
+) {
+    push_name16(buf, sectname);
+    push_name16(buf, segname);
+    push_u64_le(buf, addr);
+    push_u64_le(buf, size);
+    push_u32_le(buf, offset);
+    push_u32_le(buf, align_log2);
+    push_u32_le(buf, 0); // reloff
+    push_u32_le(buf, 0); // nreloc
+    push_u32_le(buf, flags);
+    push_u32_le(buf, 0); // reserved1
+    push_u32_le(buf, 0); // reserved2
+    push_u32_le(buf, 0); // reserved3
+}
+
+fn push_linkedit_data_cmd(buf: &mut Vec<u8>, cmd: u32, dataoff: u32, datasize: u32) {
+    push_u32_le(buf, cmd);
+    push_u32_le(buf, 16);
+    push_u32_le(buf, dataoff);
+    push_u32_le(buf, datasize);
+}
+
+/// Builder for a standalone 64-bit ARM64 Mach-O executable.
+#[derive(Drop)]
+pub struct MachoBuilder {
+    text: Vec<u8>,
+    rodata: Vec<u8>,
+    data: Vec<u8>,
+    imports: Vec<Vec<u8>>,
+    relocs: Vec<Relocation>,
+    entry_offset: usize,
+    identifier: Vec<u8>,
+    uuid: [u8; 16],
+}
+
+impl MachoBuilder {
+    pub fn new(identifier: &[u8]) -> MachoBuilder {
+        MachoBuilder {
+            text: Vec::new(),
+            rodata: Vec::new(),
+            data: Vec::new(),
+            imports: Vec::new(),
+            relocs: Vec::new(),
+            entry_offset: 0,
+            identifier: identifier.to_vec(),
+            uuid: [
+                0x52, 0x41, 0x54, 0x54, 0x4C, 0x45, 0x41, 0x52,
+                0x4D, 0x36, 0x34, 0x00, 0x00, 0x00, 0x00, 0x01,
+            ],
+        }
+    }
+
+    /// Set the machine code bytes for `__TEXT,__text` and their relocations.
+    pub fn set_text(&mut self, text: Vec<u8>, relocs: Vec<Relocation>, entry_offset: usize) {
+        self.text = text;
+        self.relocs = relocs;
+        self.entry_offset = entry_offset;
+    }
+
+    /// Append bytes to `__TEXT,__const` and return the starting offset within `__const`.
+    pub fn add_rodata(&mut self, bytes: &[u8], align: usize) -> usize {
+        let a = if align == 0 { 1 } else { align };
+        let start = align_up(self.rodata.len(), a);
+        pad_to(&mut self.rodata, start);
+        let mut i = 0;
+        while i < bytes.len() {
+            self.rodata.push(bytes[i]);
+            i += 1;
+        }
+        start
+    }
+
+    /// Reserve zero-initialized bytes in `__DATA,__data` and return their starting offset.
+    pub fn add_data_zeroed(&mut self, size: usize, align: usize) -> usize {
+        let a = if align == 0 { 1 } else { align };
+        let start = align_up(self.data.len(), a);
+        pad_to(&mut self.data, start + size);
+        start
+    }
+
+    /// Register an imported symbol name (e.g. `b"_write"`) from `/usr/lib/libSystem.B.dylib`
+    /// and return its GOT index.
+    pub fn add_import(&mut self, sym_name: &[u8]) -> usize {
+        let idx = self.imports.len();
+        self.imports.push(sym_name.to_vec());
+        idx
+    }
+
+    /// Build the `LC_DYLD_CHAINED_FIXUPS` payload for `__DATA_CONST`.
+    fn build_chained_fixups(&self, data_const_fileoff: u64, data_const_pages: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        let num_imports = self.imports.len();
+
+        // starts_in_image: seg_count (4) + 5 * u32 (20) = 24 bytes
+        let starts_offset = 28usize;
+        let seg_info_rel = 24usize;
+        // starts_in_segment: 4+2+2+8+4+2 = 22 bytes + 2 * page_count bytes
+        let seg_info_size = 22usize + (data_const_pages as usize) * 2;
+        let imports_offset = align_up(starts_offset + seg_info_rel + seg_info_size, 4);
+        let symbols_offset = imports_offset + num_imports * 4;
+
+        // dyld_chained_fixups_header (28 bytes)
+        push_u32_le(&mut out, 0); // fixups_version
+        push_u32_le(&mut out, starts_offset as u32);
+        push_u32_le(&mut out, imports_offset as u32);
+        push_u32_le(&mut out, symbols_offset as u32);
+        push_u32_le(&mut out, num_imports as u32);
+        push_u32_le(&mut out, DYLD_CHAINED_IMPORT);
+        push_u32_le(&mut out, 0); // symbols_format (uncompressed)
+
+        // dyld_chained_starts_in_image (5 segments: __PAGEZERO, __TEXT, __DATA_CONST, __DATA, __LINKEDIT)
+        push_u32_le(&mut out, 5);
+        push_u32_le(&mut out, 0); // __PAGEZERO
+        push_u32_le(&mut out, 0); // __TEXT
+        push_u32_le(&mut out, seg_info_rel as u32); // __DATA_CONST
+        push_u32_le(&mut out, 0); // __DATA
+        push_u32_le(&mut out, 0); // __LINKEDIT
+
+        // dyld_chained_starts_in_segment for __DATA_CONST
+        push_u32_le(&mut out, seg_info_size as u32);
+        push_u16_le(&mut out, PAGE_SIZE as u16);
+        push_u16_le(&mut out, DYLD_CHAINED_PTR_64);
+        push_u64_le(&mut out, data_const_fileoff);
+        push_u32_le(&mut out, 0); // max_valid_pointer
+        push_u16_le(&mut out, data_const_pages);
+        let mut p = 0u16;
+        while p < data_const_pages {
+            if p == 0 && num_imports > 0 {
+                push_u16_le(&mut out, 0); // chain starts at offset 0 of page 0
+            } else {
+                push_u16_le(&mut out, DYLD_CHAINED_PTR_START_NONE);
+            }
+            p += 1;
+        }
+
+        pad_to(&mut out, imports_offset);
+
+        // Build symbols pool (leading NUL byte so valid offsets >= 1) and import table
+        let mut symbols = Vec::new();
+        symbols.push(0u8);
+        let mut i = 0;
+        while i < num_imports {
+            let name_off = symbols.len() as u32;
+            let entry: u32 = 1u32 | (name_off << 9); // lib_ordinal = 1 (libSystem.B.dylib), weak = 0
+            push_u32_le(&mut out, entry);
+            let sym = &self.imports[i];
+            let mut j = 0;
+            while j < sym.len() {
+                symbols.push(sym[j]);
+                j += 1;
+            }
+            symbols.push(0u8);
+            i += 1;
+        }
+
+        let mut k = 0;
+        while k < symbols.len() {
+            out.push(symbols[k]);
+            k += 1;
+        }
+        // Align blob size to 8 bytes
+        let aligned = align_up(out.len(), 8);
+        pad_to(&mut out, aligned);
+        out
+    }
+
+    /// Emit the complete, signed 64-bit ARM64 Mach-O executable bytes.
+    pub fn emit(&self) -> Result<Vec<u8>, MachoError> {
+        let num_imports = self.imports.len();
+        let got_size = num_imports * 8;
+        if got_size > PAGE_SIZE {
+            return Err(MachoError::TooManyImports);
+        }
+
+        // Exact load command sizes (16 commands total):
+        //   __PAGEZERO:             72
+        //   __TEXT (2 sects):       72 + 160 = 232
+        //   __DATA_CONST (1 sect):  72 + 80 = 152
+        //   __DATA (1 sect):        72 + 80 = 152
+        //   __LINKEDIT:             72
+        //   LC_DYLD_CHAINED_FIXUPS: 16
+        //   LC_DYLD_EXPORTS_TRIE:   16
+        //   LC_SYMTAB:              24
+        //   LC_DYSYMTAB:            80
+        //   LC_LOAD_DYLINKER:       32 (12 + "/usr/lib/dyld\0" padded to 8)
+        //   LC_UUID:                24
+        //   LC_BUILD_VERSION:       24
+        //   LC_SOURCE_VERSION:      16
+        //   LC_MAIN:                24
+        //   LC_LOAD_DYLIB:          56 (24 + "/usr/lib/libSystem.B.dylib\0" padded to 8)
+        //   LC_CODE_SIGNATURE:      16
+        let dylinker_path = b"/usr/lib/dyld";
+        let dylinker_cmd_size = align_up(12 + dylinker_path.len() + 1, 8); // 32
+        let dylib_path = b"/usr/lib/libSystem.B.dylib";
+        let dylib_cmd_size = align_up(24 + dylib_path.len() + 1, 8); // 56
+
+        let ncmds: u32 = 16;
+        let sizeofcmds: usize = 72
+            + (72 + 160)
+            + (72 + 80)
+            + (72 + 80)
+            + 72
+            + 16
+            + 16
+            + 24
+            + 80
+            + dylinker_cmd_size
+            + 24
+            + 24
+            + 16
+            + 24
+            + dylib_cmd_size
+            + 16;
+
+        let header_and_cmds = 32 + sizeofcmds;
+        let text_off = align_up(header_and_cmds, 16);
+        let text_size = self.text.len();
+        let rodata_off = align_up(text_off + text_size, 8);
+        let rodata_size = self.rodata.len();
+        let text_seg_size = align_up(rodata_off + rodata_size, PAGE_SIZE);
+
+        let data_const_fileoff = text_seg_size;
+        let data_const_vmaddr = BASE_VMADDR + (data_const_fileoff as u64);
+        let data_const_seg_size = PAGE_SIZE;
+
+        let data_fileoff = data_const_fileoff + data_const_seg_size;
+        let data_vmaddr = BASE_VMADDR + (data_fileoff as u64);
+        let data_size = self.data.len();
+        let data_seg_size = if data_size == 0 {
+            PAGE_SIZE
+        } else {
+            align_up(data_size, PAGE_SIZE)
+        };
+
+        let linkedit_fileoff = data_fileoff + data_seg_size;
+        let linkedit_vmaddr = BASE_VMADDR + (linkedit_fileoff as u64);
+
+        // Build __LINKEDIT contents before code signature
+        let fixups_blob = self.build_chained_fixups(data_const_fileoff as u64, 1);
+        let fixups_off = linkedit_fileoff;
+        let fixups_size = fixups_blob.len();
+
+        let exports_off = align_up(fixups_off + fixups_size, 8);
+        let exports_size = 8usize; // empty trie
+
+        let strtab_off = align_up(exports_off + exports_size, 8);
+        let strtab_size = 4usize; // 4 zero bytes
+
+        let sig_off = align_up(strtab_off + strtab_size, 16);
+        let code_limit = sig_off;
+        let n_code_slots = (code_limit + 4095) / 4096;
+
+        let ident_padded_len = align_up(self.identifier.len() + 1, 4);
+        let cd_header_len = 88usize;
+        let hash_offset = cd_header_len + ident_padded_len;
+        let cd_len = hash_offset + n_code_slots * 32;
+        let sig_size = 20 + cd_len;
+
+        let linkedit_filesize = (sig_off + sig_size) - linkedit_fileoff;
+        let linkedit_vmsize = align_up(linkedit_filesize, PAGE_SIZE);
+
+        // Copy __text and apply relocations
+        let mut patched_text = self.text.clone();
+        let text_vmaddr = BASE_VMADDR + (text_off as u64);
+        let rodata_vmaddr = BASE_VMADDR + (rodata_off as u64);
+
+        let mut ri = 0;
+        while ri < self.relocs.len() {
+            let rel = self.relocs[ri];
+            if rel.offset + 4 > patched_text.len() {
+                return Err(MachoError::InvalidRelocation);
+            }
+            let target_va = match rel.target {
+                RelocTarget::Got { index } => {
+                    if index >= num_imports {
+                        return Err(MachoError::InvalidRelocation);
+                    }
+                    data_const_vmaddr + (index as u64) * 8
+                }
+                RelocTarget::Rodata { offset } => {
+                    if offset > rodata_size {
+                        return Err(MachoError::InvalidRelocation);
+                    }
+                    rodata_vmaddr + (offset as u64)
+                }
+                RelocTarget::Data { offset } => {
+                    if offset > data_seg_size {
+                        return Err(MachoError::InvalidRelocation);
+                    }
+                    data_vmaddr + (offset as u64)
+                }
+                RelocTarget::Text { offset } => {
+                    if offset > text_size {
+                        return Err(MachoError::InvalidRelocation);
+                    }
+                    text_vmaddr + (offset as u64)
+                }
+            };
+            let inst_va = text_vmaddr + (rel.offset as u64);
+            let orig = read_u32_le(&patched_text, rel.offset);
+            let updated = match rel.kind {
+                RelocKind::Adrp => {
+                    let target_page = (target_va & !0xFFF_u64) as i64;
+                    let inst_page = (inst_va & !0xFFF_u64) as i64;
+                    let page_delta = (target_page - inst_page) >> 12;
+                    let raw = (page_delta as i32 as u32) & 0x001F_FFFF;
+                    let immlo = raw & 3;
+                    let immhi = (raw >> 2) & 0x0007_FFFF;
+                    (orig & 0x9F00_001F) | (immlo << 29) | (immhi << 5)
+                }
+                RelocKind::AddPageOff => {
+                    let imm12 = (target_va & 0xFFF) as u32;
+                    (orig & 0xFFC0_03FF) | (imm12 << 10)
+                }
+                RelocKind::LdrPageOff64 => {
+                    let imm12 = ((target_va & 0xFFF) >> 3) as u32;
+                    (orig & 0xFFC0_03FF) | (imm12 << 10)
+                }
+                RelocKind::Branch26 => {
+                    let delta = ((target_va as i64) - (inst_va as i64)) >> 2;
+                    let imm26 = (delta as i32 as u32) & 0x03FF_FFFF;
+                    (orig & 0xFC00_0000) | imm26
+                }
+            };
+            write_u32_le(&mut patched_text, rel.offset, updated);
+            ri += 1;
+        }
+
+        // Assemble final Mach-O image
+        let mut out = Vec::new();
+
+        // mach_header_64 (32 bytes)
+        push_u32_le(&mut out, MH_MAGIC_64);
+        push_u32_le(&mut out, CPU_TYPE_ARM64);
+        push_u32_le(&mut out, CPU_SUBTYPE_ARM64_ALL);
+        push_u32_le(&mut out, MH_EXECUTE);
+        push_u32_le(&mut out, ncmds);
+        push_u32_le(&mut out, sizeofcmds as u32);
+        push_u32_le(&mut out, MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE);
+        push_u32_le(&mut out, 0); // reserved
+
+        // 1. __PAGEZERO
+        push_seg_cmd(&mut out, b"__PAGEZERO", 0, BASE_VMADDR, 0, 0, 0, 0, 0, 0);
+
+        // 2. __TEXT
+        push_seg_cmd(
+            &mut out,
+            b"__TEXT",
+            BASE_VMADDR,
+            text_seg_size as u64,
+            0,
+            text_seg_size as u64,
+            5,
+            5,
+            2,
+            0,
+        );
+        push_section64(
+            &mut out,
+            b"__text",
+            b"__TEXT",
+            text_vmaddr,
+            text_size as u64,
+            text_off as u32,
+            2, // 4-byte aligned
+            S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS,
+        );
+        push_section64(
+            &mut out,
+            b"__const",
+            b"__TEXT",
+            rodata_vmaddr,
+            rodata_size as u64,
+            rodata_off as u32,
+            3, // 8-byte aligned
+            S_REGULAR,
+        );
+
+        // 3. __DATA_CONST (SG_READ_ONLY)
+        push_seg_cmd(
+            &mut out,
+            b"__DATA_CONST",
+            data_const_vmaddr,
+            data_const_seg_size as u64,
+            data_const_fileoff as u64,
+            data_const_seg_size as u64,
+            3,
+            3,
+            1,
+            SG_READ_ONLY,
+        );
+        push_section64(
+            &mut out,
+            b"__got",
+            b"__DATA_CONST",
+            data_const_vmaddr,
+            got_size as u64,
+            data_const_fileoff as u32,
+            3, // 8-byte aligned
+            S_NON_LAZY_SYMBOL_POINTERS,
+        );
+
+        // 4. __DATA
+        push_seg_cmd(
+            &mut out,
+            b"__DATA",
+            data_vmaddr,
+            data_seg_size as u64,
+            data_fileoff as u64,
+            data_seg_size as u64,
+            3,
+            3,
+            1,
+            0,
+        );
+        push_section64(
+            &mut out,
+            b"__data",
+            b"__DATA",
+            data_vmaddr,
+            data_size as u64,
+            data_fileoff as u32,
+            3, // 8-byte aligned
+            S_REGULAR,
+        );
+
+        // 5. __LINKEDIT
+        push_seg_cmd(
+            &mut out,
+            b"__LINKEDIT",
+            linkedit_vmaddr,
+            linkedit_vmsize as u64,
+            linkedit_fileoff as u64,
+            linkedit_filesize as u64,
+            1,
+            1,
+            0,
+            0,
+        );
+
+        // 6. LC_DYLD_CHAINED_FIXUPS
+        push_linkedit_data_cmd(&mut out, LC_DYLD_CHAINED_FIXUPS, fixups_off as u32, fixups_size as u32);
+
+        // 7. LC_DYLD_EXPORTS_TRIE
+        push_linkedit_data_cmd(&mut out, LC_DYLD_EXPORTS_TRIE, exports_off as u32, exports_size as u32);
+
+        // 8. LC_SYMTAB (minimal empty table)
+        push_u32_le(&mut out, LC_SYMTAB);
+        push_u32_le(&mut out, 24);
+        push_u32_le(&mut out, 0); // symoff
+        push_u32_le(&mut out, 0); // nsyms
+        push_u32_le(&mut out, strtab_off as u32);
+        push_u32_le(&mut out, strtab_size as u32);
+
+        // 9. LC_DYSYMTAB (minimal empty table)
+        push_u32_le(&mut out, LC_DYSYMTAB);
+        push_u32_le(&mut out, 80);
+        push_zeros(&mut out, 72);
+
+        // 10. LC_LOAD_DYLINKER
+        push_u32_le(&mut out, LC_LOAD_DYLINKER);
+        push_u32_le(&mut out, dylinker_cmd_size as u32);
+        push_u32_le(&mut out, 12); // name offset
+        let mut dli = 0;
+        while dli < dylinker_path.len() {
+            out.push(dylinker_path[dli]);
+            dli += 1;
+        }
+        out.push(0);
+        push_zeros(&mut out, dylinker_cmd_size - (12 + dylinker_path.len() + 1));
+
+        // 11. LC_UUID
+        push_u32_le(&mut out, LC_UUID);
+        push_u32_le(&mut out, 24);
+        let mut ui = 0;
+        while ui < 16 {
+            out.push(self.uuid[ui]);
+            ui += 1;
+        }
+
+        // 12. LC_BUILD_VERSION (macOS 14.0.0)
+        push_u32_le(&mut out, LC_BUILD_VERSION);
+        push_u32_le(&mut out, 24);
+        push_u32_le(&mut out, 1); // PLATFORM_MACOS
+        push_u32_le(&mut out, 0x000E_0000); // minos 14.0.0
+        push_u32_le(&mut out, 0x000E_0000); // sdk 14.0.0
+        push_u32_le(&mut out, 0); // ntools
+
+        // 13. LC_SOURCE_VERSION
+        push_u32_le(&mut out, LC_SOURCE_VERSION);
+        push_u32_le(&mut out, 16);
+        push_u64_le(&mut out, 0);
+
+        // 14. LC_MAIN
+        push_u32_le(&mut out, LC_MAIN);
+        push_u32_le(&mut out, 24);
+        push_u64_le(&mut out, (text_off + self.entry_offset) as u64);
+        push_u64_le(&mut out, 0); // default stack size
+
+        // 15. LC_LOAD_DYLIB (/usr/lib/libSystem.B.dylib)
+        push_u32_le(&mut out, LC_LOAD_DYLIB);
+        push_u32_le(&mut out, dylib_cmd_size as u32);
+        push_u32_le(&mut out, 24); // name offset
+        push_u32_le(&mut out, 2); // timestamp
+        push_u32_le(&mut out, 0x0547_0000); // current_version (1351.0.0)
+        push_u32_le(&mut out, 0x0001_0000); // compatibility_version (1.0.0)
+        push_cstr_padded8(&mut out, dylib_path);
+
+        // 16. LC_CODE_SIGNATURE
+        push_linkedit_data_cmd(&mut out, LC_CODE_SIGNATURE, sig_off as u32, sig_size as u32);
+
+        // Emit __TEXT,__text and __TEXT,__const
+        pad_to(&mut out, text_off);
+        let mut ti = 0;
+        while ti < patched_text.len() {
+            out.push(patched_text[ti]);
+            ti += 1;
+        }
+        pad_to(&mut out, rodata_off);
+        let mut ci = 0;
+        while ci < self.rodata.len() {
+            out.push(self.rodata[ci]);
+            ci += 1;
+        }
+        pad_to(&mut out, data_const_fileoff);
+
+        // Emit __DATA_CONST,__got with DYLD_CHAINED_PTR_64_BIND entries
+        let mut gi = 0;
+        while gi < num_imports {
+            let next: u64 = if gi + 1 < num_imports { 2 } else { 0 }; // stride = 4 bytes -> 8-byte step = 2
+            let bind_ptr: u64 = (1u64 << 63) | (next << 51) | (gi as u64);
+            push_u64_le(&mut out, bind_ptr);
+            gi += 1;
+        }
+        pad_to(&mut out, data_fileoff);
+
+        // Emit __DATA,__data
+        let mut di = 0;
+        while di < self.data.len() {
+            out.push(self.data[di]);
+            di += 1;
+        }
+        pad_to(&mut out, linkedit_fileoff);
+
+        // Emit __LINKEDIT: chained fixups, empty exports trie, empty strtab
+        let mut fi = 0;
+        while fi < fixups_blob.len() {
+            out.push(fixups_blob[fi]);
+            fi += 1;
+        }
+        pad_to(&mut out, exports_off);
+        push_zeros(&mut out, exports_size);
+        pad_to(&mut out, strtab_off);
+        push_zeros(&mut out, strtab_size);
+        pad_to(&mut out, code_limit);
+
+        // Compute SHA-256 page hashes over out[0..code_limit]
+        let mut hashes = Vec::new();
+        let mut page = 0;
+        while page < n_code_slots {
+            let start = page * 4096;
+            let raw_end = start + 4096;
+            let end = if raw_end < code_limit { raw_end } else { code_limit };
+            let digest = sha256(&out[start..end]);
+            let mut hi = 0;
+            while hi < 32 {
+                hashes.push(digest[hi]);
+                hi += 1;
+            }
+            page += 1;
+        }
+
+        // Append embedded ad-hoc LC_CODE_SIGNATURE (big-endian!)
+        // CS_SuperBlob header + 1 index entry
+        push_u32_be(&mut out, CSMAGIC_EMBEDDED_SIGNATURE);
+        push_u32_be(&mut out, sig_size as u32);
+        push_u32_be(&mut out, 1); // count
+        push_u32_be(&mut out, CSSLOT_CODEDIRECTORY);
+        push_u32_be(&mut out, 20); // offset to CodeDirectory
+
+        // CS_CodeDirectory v0x20400 (88-byte header)
+        push_u32_be(&mut out, CSMAGIC_CODEDIRECTORY);
+        push_u32_be(&mut out, cd_len as u32);
+        push_u32_be(&mut out, 0x0002_0400); // version
+        push_u32_be(&mut out, CS_ADHOC | CS_LINKER_SIGNED);
+        push_u32_be(&mut out, hash_offset as u32);
+        push_u32_be(&mut out, cd_header_len as u32); // identOffset
+        push_u32_be(&mut out, 0); // nSpecialSlots
+        push_u32_be(&mut out, n_code_slots as u32);
+        push_u32_be(&mut out, code_limit as u32);
+        out.push(32); // hashSize (SHA-256)
+        out.push(CS_HASHTYPE_SHA256);
+        out.push(0); // platform
+        out.push(12); // pageSize (log2(4096) = 12)
+        push_u32_be(&mut out, 0); // spare2
+        push_u32_be(&mut out, 0); // scatterOffset
+        push_u32_be(&mut out, 0); // teamOffset
+        push_u32_be(&mut out, 0); // spare3
+        push_u64_be(&mut out, 0); // codeLimit64
+        push_u64_be(&mut out, 0); // execSegBase
+        push_u64_be(&mut out, text_seg_size as u64); // execSegLimit
+        push_u64_be(&mut out, CS_EXECSEG_MAIN_BINARY); // execSegFlags
+
+        // Identifier string (NUL-terminated, padded to 4 bytes)
+        let mut ii = 0;
+        while ii < self.identifier.len() {
+            out.push(self.identifier[ii]);
+            ii += 1;
+        }
+        out.push(0);
+        push_zeros(&mut out, ident_padded_len - (self.identifier.len() + 1));
+
+        // Page hashes
+        let mut hbi = 0;
+        while hbi < hashes.len() {
+            out.push(hashes[hbi]);
+            hbi += 1;
+        }
+
+        Ok(out)
+    }
+}

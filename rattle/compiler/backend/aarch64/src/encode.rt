@@ -1,0 +1,434 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! 32-bit little-endian AArch64 instruction encoder.
+
+use crate::inst::{Inst, MemAddr, PairMode, Reg, Shift, Width, XZR};
+
+/// Encode an `Add`/`Adds`/`Sub`/`Subs` immediate instruction.
+fn enc_add_sub_imm(width: Width, op: u32, s: u32, rd: Reg, rn: Reg, imm12: u16, shift12: bool) -> u32 {
+    let sh = if shift12 { 1 } else { 0 };
+    (width.sf() << 31)
+        | (op << 30)
+        | (s << 29)
+        | (0b100010 << 23)
+        | (sh << 22)
+        | (((imm12 & 0x0FFF) as u32) << 10)
+        | (rn.index() << 5)
+        | rd.index()
+}
+
+/// Encode an `Add`/`Adds`/`Sub`/`Subs` shifted-register instruction.
+fn enc_add_sub_reg(
+    width: Width,
+    op: u32,
+    s: u32,
+    rd: Reg,
+    rn: Reg,
+    rm: Reg,
+    shift: Shift,
+    amount: u8,
+) -> u32 {
+    (width.sf() << 31)
+        | (op << 30)
+        | (s << 29)
+        | (0b01011 << 24)
+        | (shift.code() << 22)
+        | (rm.index() << 16)
+        | (((amount & 0x3F) as u32) << 10)
+        | (rn.index() << 5)
+        | rd.index()
+}
+
+/// Encode a logical shifted-register instruction (`AND`/`ORR`/`EOR`/`ANDS`).
+fn enc_logic_reg(
+    width: Width,
+    opc: u32,
+    n_inv: u32,
+    rd: Reg,
+    rn: Reg,
+    rm: Reg,
+    shift: Shift,
+    amount: u8,
+) -> u32 {
+    (width.sf() << 31)
+        | (opc << 29)
+        | (0b01010 << 24)
+        | (shift.code() << 22)
+        | (n_inv << 21)
+        | (rm.index() << 16)
+        | (((amount & 0x3F) as u32) << 10)
+        | (rn.index() << 5)
+        | rd.index()
+}
+
+/// Encode `UBFM` (op=2) or `SBFM` (op=0).
+fn enc_bitfield(width: Width, opc: u32, rd: Reg, rn: Reg, immr: u8, imms: u8) -> u32 {
+    let sf = width.sf();
+    (sf << 31)
+        | (opc << 29)
+        | (0b100110 << 23)
+        | (sf << 22)
+        | (((immr & 0x3F) as u32) << 16)
+        | (((imms & 0x3F) as u32) << 10)
+        | (rn.index() << 5)
+        | rd.index()
+}
+
+/// Encode a PC-relative address instruction (`ADR` or `ADRP`).
+fn enc_adr(is_page: bool, rd: Reg, imm21: i32) -> u32 {
+    let raw = (imm21 as u32) & 0x001F_FFFF;
+    let immlo = raw & 3;
+    let immhi = (raw >> 2) & 0x0007_FFFF;
+    let op = if is_page { 1 } else { 0 };
+    (op << 31) | (immlo << 29) | (0b10000 << 24) | (immhi << 5) | rd.index()
+}
+
+/// Encode a single-register load/store instruction.
+fn enc_mem(size: u32, opc: u32, rt: Reg, addr: MemAddr) -> u32 {
+    match addr {
+        MemAddr::UnsignedOffset { base, offset } => {
+            let scaled = (offset >> size) & 0x0FFF;
+            (size << 30)
+                | (0b111001 << 24)
+                | (opc << 22)
+                | (scaled << 10)
+                | (base.index() << 5)
+                | rt.index()
+        }
+        MemAddr::Unscaled { base, offset } => {
+            let imm9 = (offset as i32 as u32) & 0x01FF;
+            (size << 30)
+                | (0b111000 << 24)
+                | (opc << 22)
+                | (imm9 << 12)
+                | (0b00 << 10)
+                | (base.index() << 5)
+                | rt.index()
+        }
+        MemAddr::PostIndex { base, offset } => {
+            let imm9 = (offset as i32 as u32) & 0x01FF;
+            (size << 30)
+                | (0b111000 << 24)
+                | (opc << 22)
+                | (imm9 << 12)
+                | (0b01 << 10)
+                | (base.index() << 5)
+                | rt.index()
+        }
+        MemAddr::PreIndex { base, offset } => {
+            let imm9 = (offset as i32 as u32) & 0x01FF;
+            (size << 30)
+                | (0b111000 << 24)
+                | (opc << 22)
+                | (imm9 << 12)
+                | (0b11 << 10)
+                | (base.index() << 5)
+                | rt.index()
+        }
+    }
+}
+
+/// Encode an `LDP` (is_load=true) or `STP` (is_load=false) instruction.
+fn enc_pair(
+    width: Width,
+    is_load: bool,
+    rt1: Reg,
+    rt2: Reg,
+    base: Reg,
+    offset: i16,
+    mode: PairMode,
+) -> u32 {
+    let (opc, shift) = match width {
+        Width::W32 => (0b00, 2),
+        Width::W64 => (0b10, 3),
+    };
+    let idx = match mode {
+        PairMode::PostIndex => 0b001,
+        PairMode::SignedOffset => 0b010,
+        PairMode::PreIndex => 0b011,
+    };
+    let l = if is_load { 1 } else { 0 };
+    let scaled = ((offset as i32) >> shift) as u32 & 0x7F;
+    (opc << 30)
+        | (0b1010 << 26)
+        | (idx << 23)
+        | (l << 22)
+        | (scaled << 15)
+        | (rt2.index() << 10)
+        | (base.index() << 5)
+        | rt1.index()
+}
+
+/// Encode one AArch64 instruction into its 32-bit machine word.
+pub fn encode_inst(inst: Inst) -> u32 {
+    match inst {
+        Inst::MovZ { width, rd, imm16, hw } => {
+            (width.sf() << 31)
+                | (0b10 << 29)
+                | (0b100101 << 23)
+                | (((hw & 3) as u32) << 21)
+                | ((imm16 as u32) << 5)
+                | rd.index()
+        }
+        Inst::MovN { width, rd, imm16, hw } => {
+            (width.sf() << 31)
+                | (0b00 << 29)
+                | (0b100101 << 23)
+                | (((hw & 3) as u32) << 21)
+                | ((imm16 as u32) << 5)
+                | rd.index()
+        }
+        Inst::MovK { width, rd, imm16, hw } => {
+            (width.sf() << 31)
+                | (0b11 << 29)
+                | (0b100101 << 23)
+                | (((hw & 3) as u32) << 21)
+                | ((imm16 as u32) << 5)
+                | rd.index()
+        }
+        Inst::MovReg { width, rd, rm } => enc_logic_reg(width, 1, 0, rd, XZR, rm, Shift::Lsl, 0),
+        Inst::MovSp { width, rd, rn } => enc_add_sub_imm(width, 0, 0, rd, rn, 0, false),
+        Inst::Adr { rd, imm21 } => enc_adr(false, rd, imm21),
+        Inst::Adrp { rd, imm21 } => enc_adr(true, rd, imm21),
+
+        Inst::AddImm { width, rd, rn, imm12, shift12 } => {
+            enc_add_sub_imm(width, 0, 0, rd, rn, imm12, shift12)
+        }
+        Inst::AddsImm { width, rd, rn, imm12, shift12 } => {
+            enc_add_sub_imm(width, 0, 1, rd, rn, imm12, shift12)
+        }
+        Inst::SubImm { width, rd, rn, imm12, shift12 } => {
+            enc_add_sub_imm(width, 1, 0, rd, rn, imm12, shift12)
+        }
+        Inst::SubsImm { width, rd, rn, imm12, shift12 } => {
+            enc_add_sub_imm(width, 1, 1, rd, rn, imm12, shift12)
+        }
+
+        Inst::AddReg { width, rd, rn, rm, shift, amount } => {
+            enc_add_sub_reg(width, 0, 0, rd, rn, rm, shift, amount)
+        }
+        Inst::AddsReg { width, rd, rn, rm, shift, amount } => {
+            enc_add_sub_reg(width, 0, 1, rd, rn, rm, shift, amount)
+        }
+        Inst::SubReg { width, rd, rn, rm, shift, amount } => {
+            enc_add_sub_reg(width, 1, 0, rd, rn, rm, shift, amount)
+        }
+        Inst::SubsReg { width, rd, rn, rm, shift, amount } => {
+            enc_add_sub_reg(width, 1, 1, rd, rn, rm, shift, amount)
+        }
+        Inst::AndReg { width, rd, rn, rm, shift, amount } => {
+            enc_logic_reg(width, 0, 0, rd, rn, rm, shift, amount)
+        }
+        Inst::OrrReg { width, rd, rn, rm, shift, amount } => {
+            enc_logic_reg(width, 1, 0, rd, rn, rm, shift, amount)
+        }
+        Inst::EorReg { width, rd, rn, rm, shift, amount } => {
+            enc_logic_reg(width, 2, 0, rd, rn, rm, shift, amount)
+        }
+        Inst::AndsReg { width, rd, rn, rm, shift, amount } => {
+            enc_logic_reg(width, 3, 0, rd, rn, rm, shift, amount)
+        }
+
+        Inst::CmpReg { width, rn, rm } => enc_add_sub_reg(width, 1, 1, XZR, rn, rm, Shift::Lsl, 0),
+        Inst::CmpImm { width, rn, imm12, shift12 } => {
+            enc_add_sub_imm(width, 1, 1, XZR, rn, imm12, shift12)
+        }
+        Inst::CmnReg { width, rn, rm } => enc_add_sub_reg(width, 0, 1, XZR, rn, rm, Shift::Lsl, 0),
+        Inst::CmnImm { width, rn, imm12, shift12 } => {
+            enc_add_sub_imm(width, 0, 1, XZR, rn, imm12, shift12)
+        }
+        Inst::TstReg { width, rn, rm } => enc_logic_reg(width, 3, 0, XZR, rn, rm, Shift::Lsl, 0),
+        Inst::Neg { width, rd, rm } => enc_add_sub_reg(width, 1, 0, rd, XZR, rm, Shift::Lsl, 0),
+        Inst::Mvn { width, rd, rm } => enc_logic_reg(width, 1, 1, rd, XZR, rm, Shift::Lsl, 0),
+        Inst::Csel { width, rd, rn, rm, cond } => {
+            (width.sf() << 31)
+                | 0x1A80_0000
+                | (rm.index() << 16)
+                | (cond.code() << 12)
+                | (rn.index() << 5)
+                | rd.index()
+        }
+
+        Inst::Ubfm { width, rd, rn, immr, imms } => enc_bitfield(width, 2, rd, rn, immr, imms),
+        Inst::Sbfm { width, rd, rn, immr, imms } => enc_bitfield(width, 0, rd, rn, immr, imms),
+        Inst::LslImm { width, rd, rn, shift } => {
+            let max = match width {
+                Width::W32 => 31u8,
+                Width::W64 => 63u8,
+            };
+            let s = shift & max;
+            let immr = ((max + 1) - s) & max;
+            let imms = max - s;
+            enc_bitfield(width, 2, rd, rn, immr, imms)
+        }
+        Inst::LsrImm { width, rd, rn, shift } => {
+            let max = match width {
+                Width::W32 => 31u8,
+                Width::W64 => 63u8,
+            };
+            enc_bitfield(width, 2, rd, rn, shift & max, max)
+        }
+        Inst::AsrImm { width, rd, rn, shift } => {
+            let max = match width {
+                Width::W32 => 31u8,
+                Width::W64 => 63u8,
+            };
+            enc_bitfield(width, 0, rd, rn, shift & max, max)
+        }
+        Inst::LslReg { width, rd, rn, rm } => {
+            (width.sf() << 31) | 0x1AC0_2000 | (rm.index() << 16) | (rn.index() << 5) | rd.index()
+        }
+        Inst::LsrReg { width, rd, rn, rm } => {
+            (width.sf() << 31) | 0x1AC0_2400 | (rm.index() << 16) | (rn.index() << 5) | rd.index()
+        }
+        Inst::AsrReg { width, rd, rn, rm } => {
+            (width.sf() << 31) | 0x1AC0_2800 | (rm.index() << 16) | (rn.index() << 5) | rd.index()
+        }
+
+        Inst::Mul { width, rd, rn, rm } => {
+            (width.sf() << 31)
+                | 0x1B00_0000
+                | (rm.index() << 16)
+                | (XZR.index() << 10)
+                | (rn.index() << 5)
+                | rd.index()
+        }
+        Inst::Madd { width, rd, rn, rm, ra } => {
+            (width.sf() << 31)
+                | 0x1B00_0000
+                | (rm.index() << 16)
+                | (ra.index() << 10)
+                | (rn.index() << 5)
+                | rd.index()
+        }
+        Inst::Msub { width, rd, rn, rm, ra } => {
+            (width.sf() << 31)
+                | 0x1B00_8000
+                | (rm.index() << 16)
+                | (ra.index() << 10)
+                | (rn.index() << 5)
+                | rd.index()
+        }
+        Inst::Udiv { width, rd, rn, rm } => {
+            (width.sf() << 31) | 0x1AC0_0800 | (rm.index() << 16) | (rn.index() << 5) | rd.index()
+        }
+        Inst::Sdiv { width, rd, rn, rm } => {
+            (width.sf() << 31) | 0x1AC0_0C00 | (rm.index() << 16) | (rn.index() << 5) | rd.index()
+        }
+
+        Inst::Sxtb { width, rd, rn } => enc_bitfield(width, 0, rd, rn, 0, 7),
+        Inst::Sxth { width, rd, rn } => enc_bitfield(width, 0, rd, rn, 0, 15),
+        Inst::Sxtw { rd, rn } => enc_bitfield(Width::W64, 0, rd, rn, 0, 31),
+        Inst::Uxtb { rd, rn } => enc_bitfield(Width::W32, 2, rd, rn, 0, 7),
+        Inst::Uxth { rd, rn } => enc_bitfield(Width::W32, 2, rd, rn, 0, 15),
+
+        Inst::Ldr { width, rt, addr } => {
+            let size = match width {
+                Width::W32 => 2,
+                Width::W64 => 3,
+            };
+            enc_mem(size, 1, rt, addr)
+        }
+        Inst::Str { width, rt, addr } => {
+            let size = match width {
+                Width::W32 => 2,
+                Width::W64 => 3,
+            };
+            enc_mem(size, 0, rt, addr)
+        }
+        Inst::Ldrb { rt, addr } => enc_mem(0, 1, rt, addr),
+        Inst::Strb { rt, addr } => enc_mem(0, 0, rt, addr),
+        Inst::Ldrh { rt, addr } => enc_mem(1, 1, rt, addr),
+        Inst::Strh { rt, addr } => enc_mem(1, 0, rt, addr),
+        Inst::Ldrsb { width, rt, addr } => {
+            let opc = match width {
+                Width::W32 => 3,
+                Width::W64 => 2,
+            };
+            enc_mem(0, opc, rt, addr)
+        }
+        Inst::Ldrsh { width, rt, addr } => {
+            let opc = match width {
+                Width::W32 => 3,
+                Width::W64 => 2,
+            };
+            enc_mem(1, opc, rt, addr)
+        }
+        Inst::Ldrsw { rt, addr } => enc_mem(2, 2, rt, addr),
+        Inst::Ldp { width, rt1, rt2, base, offset, mode } => {
+            enc_pair(width, true, rt1, rt2, base, offset, mode)
+        }
+        Inst::Stp { width, rt1, rt2, base, offset, mode } => {
+            enc_pair(width, false, rt1, rt2, base, offset, mode)
+        }
+
+        Inst::B { imm26 } => 0x1400_0000 | ((imm26 as u32) & 0x03FF_FFFF),
+        Inst::Bl { imm26 } => 0x9400_0000 | ((imm26 as u32) & 0x03FF_FFFF),
+        Inst::BCond { cond, imm19 } => {
+            0x5400_0000 | (((imm19 as u32) & 0x0007_FFFF) << 5) | cond.code()
+        }
+        Inst::Cbz { width, rt, imm19 } => {
+            (width.sf() << 31)
+                | 0x3400_0000
+                | (((imm19 as u32) & 0x0007_FFFF) << 5)
+                | rt.index()
+        }
+        Inst::Cbnz { width, rt, imm19 } => {
+            (width.sf() << 31)
+                | 0x3500_0000
+                | (((imm19 as u32) & 0x0007_FFFF) << 5)
+                | rt.index()
+        }
+        Inst::Br { rn } => 0xD61F_0000 | (rn.index() << 5),
+        Inst::Blr { rn } => 0xD63F_0000 | (rn.index() << 5),
+        Inst::Ret { rn } => 0xD65F_0000 | (rn.index() << 5),
+        Inst::Brk { imm16 } => 0xD420_0000 | ((imm16 as u32) << 5),
+        Inst::Nop => 0xD503_201F,
+        Inst::Dmb { option } => 0xD503_30BF | (((option & 0xF) as u32) << 8),
+
+        Inst::FmovReg { dd, dn } => 0x1E60_4000 | (dn.index() << 5) | dd.index(),
+        Inst::FmovFromGpr { dd, rn } => 0x9E67_0000 | (rn.index() << 5) | dd.index(),
+        Inst::FmovToGpr { rd, dn } => 0x9E66_0000 | (dn.index() << 5) | rd.index(),
+        Inst::Fadd { dd, dn, dm } => {
+            0x1E60_2800 | (dm.index() << 16) | (dn.index() << 5) | dd.index()
+        }
+        Inst::Fsub { dd, dn, dm } => {
+            0x1E60_3800 | (dm.index() << 16) | (dn.index() << 5) | dd.index()
+        }
+        Inst::Fmul { dd, dn, dm } => {
+            0x1E60_0800 | (dm.index() << 16) | (dn.index() << 5) | dd.index()
+        }
+        Inst::Fdiv { dd, dn, dm } => {
+            0x1E60_1800 | (dm.index() << 16) | (dn.index() << 5) | dd.index()
+        }
+        Inst::Fcmp { dn, dm } => 0x1E60_2000 | (dm.index() << 16) | (dn.index() << 5),
+        Inst::FcmpZero { dn } => 0x1E60_2008 | (dn.index() << 5),
+        Inst::Scvtf { dd, rn } => 0x9E62_0000 | (rn.index() << 5) | dd.index(),
+        Inst::Fcvtzs { rd, dn } => 0x9E78_0000 | (dn.index() << 5) | rd.index(),
+    }
+}
+
+/// Append a 32-bit word in little-endian byte order.
+pub fn push_u32_le(buf: &mut Vec<u8>, word: u32) {
+    buf.push((word & 0xFF) as u8);
+    buf.push(((word >> 8) & 0xFF) as u8);
+    buf.push(((word >> 16) & 0xFF) as u8);
+    buf.push(((word >> 24) & 0xFF) as u8);
+}
+
+/// Overwrite a 32-bit word in little-endian byte order at `offset`.
+pub fn write_u32_le(buf: &mut [u8], offset: usize, word: u32) {
+    buf[offset] = (word & 0xFF) as u8;
+    buf[offset + 1] = ((word >> 8) & 0xFF) as u8;
+    buf[offset + 2] = ((word >> 16) & 0xFF) as u8;
+    buf[offset + 3] = ((word >> 24) & 0xFF) as u8;
+}
+
+/// Read a 32-bit word in little-endian byte order at `offset`.
+pub fn read_u32_le(buf: &[u8], offset: usize) -> u32 {
+    (buf[offset] as u32)
+        | ((buf[offset + 1] as u32) << 8)
+        | ((buf[offset + 2] as u32) << 16)
+        | ((buf[offset + 3] as u32) << 24)
+}

@@ -42,14 +42,14 @@ const SCN_TEXT: u32 = 0x6000_0020; // CNT_CODE | MEM_EXECUTE | MEM_READ
 const SCN_DATA: u32 = 0xC000_0040; // CNT_INITIALIZED_DATA | MEM_READ | MEM_WRITE
 
 const IAT_OFFSET: usize = 0x00;
-const IDT_OFFSET: usize = 0x80;
-const ILT_OFFSET: usize = 0xC0;
-const NAMES_OFFSET: usize = 0x140;
-const IAT_SLOTS: usize = 16;
-const IAT_BYTES: usize = IAT_SLOTS * 8; // 128 bytes
+const IDT_OFFSET: usize = 0x100;
+const ILT_OFFSET: usize = 0x140;
+const NAMES_OFFSET: usize = 0x240;
+const IAT_SLOTS: usize = 32;
+const IAT_BYTES: usize = IAT_SLOTS * 8; // 256 bytes
 const IDT_BYTES: usize = 3 * 20; // 60 bytes
 
-const KERNEL32_NAMES: [&str; 11] = [
+const KERNEL32_NAMES: [&str; 22] = [
     "ExitProcess",
     "GetStdHandle",
     "WriteFile",
@@ -61,6 +61,17 @@ const KERNEL32_NAMES: [&str; 11] = [
     "QueryPerformanceCounter",
     "QueryPerformanceFrequency",
     "GetLastError",
+    "CreateFileA",
+    "CloseHandle",
+    "SetFilePointerEx",
+    "GetFileInformationByHandle",
+    "GetFileAttributesExA",
+    "MoveFileExA",
+    "DeleteFileA",
+    "RemoveDirectoryA",
+    "GetCommandLineA",
+    "GetEnvironmentStringsA",
+    "FreeEnvironmentStringsA",
 ];
 
 const SYNCH_NAMES: [&str; 3] = [
@@ -222,7 +233,7 @@ fn build_idata(idata_rva: u32) -> (Vec<u8>, u32, u32, u32) {
         cursor += 1;
     }
 
-    // DLL 0 entries -> IAT slots 0..10 (slot 11 stays 0).
+    // DLL 0 entries -> IAT slots 0..21 (slot 22 stays 0).
     let mut slot = 0usize;
     for name in &KERNEL32_NAMES {
         let hint_rva = idata_rva + cursor as u32;
@@ -232,8 +243,8 @@ fn build_idata(idata_rva: u32) -> (Vec<u8>, u32, u32, u32) {
         slot += 1;
     }
 
-    // DLL 1 entries -> IAT slots 12..14 (slot 15 stays 0).
-    slot = 12;
+    // DLL 1 entries -> IAT slots 24..26 (slot 27 stays 0).
+    slot = 24;
     for name in &SYNCH_NAMES {
         let hint_rva = idata_rva + cursor as u32;
         cursor = write_hint_name(&mut page, cursor, name);
@@ -254,9 +265,9 @@ fn build_idata(idata_rva: u32) -> (Vec<u8>, u32, u32, u32) {
     write_import_descriptor(
         &mut page,
         IDT_OFFSET + 20,
-        idata_rva + (ILT_OFFSET + 12 * 8) as u32,
+        idata_rva + (ILT_OFFSET + 24 * 8) as u32,
         dll1_rva,
-        idata_rva + (IAT_OFFSET + 12 * 8) as u32,
+        idata_rva + (IAT_OFFSET + 24 * 8) as u32,
     );
     // Descriptor 2 is already zeroed.
 

@@ -1,0 +1,204 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Smoke test emitter: produces a standalone native Apple Silicon ARM64 Mach-O
+//! executable exercising `_write`, `_mmap`, `_munmap`, `_pthread_create`,
+//! `_pthread_join`, and `_exit`.
+
+use aarch64::inst::{Cond, Inst, MemAddr, PairMode, Width, FP, LR, SP, X0, X1, X16, X19, X2, X20, X21, X22, X3, X4, X5, X6, XZR};
+use aarch64::{Assembler, MachoBuilder};
+use std::env;
+use std::fs;
+
+fn build_hello_macho() -> Vec<u8> {
+    let mut macho = MachoBuilder::new(b"hello-arm64");
+
+    // Imported libSystem.B.dylib symbols
+    let imp_write = macho.add_import(b"_write");
+    let imp_mmap = macho.add_import(b"_mmap");
+    let imp_munmap = macho.add_import(b"_munmap");
+    let imp_pthread_create = macho.add_import(b"_pthread_create");
+    let imp_pthread_join = macho.add_import(b"_pthread_join");
+    let imp_exit = macho.add_import(b"_exit");
+
+    // Read-only messages in __TEXT,__const
+    let msg_hello = b"Hello from native Rattle AArch64 on macOS!\n";
+    let msg_hello_off = macho.add_rodata(msg_hello, 1);
+
+    let msg_mmap_ok = b"mmap+loop: ok\n";
+    let msg_mmap_ok_off = macho.add_rodata(msg_mmap_ok, 1);
+
+    let msg_pthread_ok = b"pthread: ok\n";
+    let msg_pthread_ok_off = macho.add_rodata(msg_pthread_ok, 1);
+
+    // Shared 8-byte slot in __DATA,__data for pthread communication
+    let shared_slot_off = macho.add_data_zeroed(8, 8);
+
+    let mut asm = Assembler::new();
+
+    // Thread entry function:
+    //   void *thread_entry(void *arg) { *(uint64_t *)arg = 0x12345678; return NULL; }
+    let thread_entry = asm.label_here();
+    asm.mov_imm64(X1, 0x1234_5678);
+    asm.emit(Inst::Str {
+        width: Width::W64,
+        rt: X1,
+        addr: MemAddr::UnsignedOffset { base: X0, offset: 0 },
+    });
+    asm.emit(Inst::Dmb { option: 0xB }); // dmb ish
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X0, imm16: 0, hw: 0 });
+    asm.ret();
+
+    // Align main to 16 bytes
+    while asm.offset() % 16 != 0 {
+        asm.emit(Inst::Nop);
+    }
+    let entry_off = asm.offset();
+
+    // Prologue: save FP/LR and reserve 16 bytes for pthread_t at [SP, #16]
+    asm.emit(Inst::Stp {
+        width: Width::W64,
+        rt1: FP,
+        rt2: LR,
+        base: SP,
+        offset: -32,
+        mode: PairMode::PreIndex,
+    });
+    asm.emit(Inst::MovSp { width: Width::W64, rd: FP, rn: SP });
+
+    let fail_exit = asm.new_label();
+
+    // 1. _write(1, msg_hello, msg_hello.len())
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X0, imm16: 1, hw: 0 });
+    asm.load_rodata_addr(X1, msg_hello_off);
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X2, imm16: msg_hello.len() as u16, hw: 0 });
+    asm.call_import(X16, imp_write);
+
+    // 2. _mmap(NULL, 16384, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANON=0x1002, -1, 0)
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X0, imm16: 0, hw: 0 });
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X1, imm16: 16384, hw: 0 });
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X2, imm16: 3, hw: 0 });
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X3, imm16: 0x1002, hw: 0 });
+    asm.emit(Inst::MovN { width: Width::W64, rd: X4, imm16: 0, hw: 0 }); // -1
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X5, imm16: 0, hw: 0 });
+    asm.call_import(X16, imp_mmap);
+
+    // Save returned pointer in X19; check != MAP_FAILED (-1)
+    asm.emit(Inst::MovReg { width: Width::W64, rd: X19, rm: X0 });
+    asm.emit(Inst::CmnImm { width: Width::W64, rn: X19, imm12: 1, shift12: false });
+    asm.b_cond_label(Cond::Eq, fail_exit);
+
+    // Compute sum(i*i for i in 1..=10) == 385 in loop, writing intermediate sum to mmap page
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X20, imm16: 1, hw: 0 }); // i = 1
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X21, imm16: 0, hw: 0 }); // sum = 0
+    let loop_top = asm.label_here();
+    asm.emit(Inst::Madd { width: Width::W64, rd: X21, rn: X20, rm: X20, ra: X21 }); // sum += i*i
+    asm.emit(Inst::Str {
+        width: Width::W64,
+        rt: X21,
+        addr: MemAddr::UnsignedOffset { base: X19, offset: 0 },
+    });
+    asm.emit(Inst::AddImm { width: Width::W64, rd: X20, rn: X20, imm12: 1, shift12: false });
+    asm.emit(Inst::CmpImm { width: Width::W64, rn: X20, imm12: 10, shift12: false });
+    asm.b_cond_label(Cond::Le, loop_top);
+
+    // Load back from mmap page and verify == 385
+    asm.emit(Inst::Ldr {
+        width: Width::W64,
+        rt: X22,
+        addr: MemAddr::UnsignedOffset { base: X19, offset: 0 },
+    });
+    asm.emit(Inst::CmpImm { width: Width::W64, rn: X22, imm12: 385, shift12: false });
+    asm.b_cond_label(Cond::Ne, fail_exit);
+
+    // _munmap(ptr, 16384)
+    asm.emit(Inst::MovReg { width: Width::W64, rd: X0, rm: X19 });
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X1, imm16: 16384, hw: 0 });
+    asm.call_import(X16, imp_munmap);
+    asm.cbnz_label(Width::W32, X0, fail_exit);
+
+    // _write(1, msg_mmap_ok, msg_mmap_ok.len())
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X0, imm16: 1, hw: 0 });
+    asm.load_rodata_addr(X1, msg_mmap_ok_off);
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X2, imm16: msg_mmap_ok.len() as u16, hw: 0 });
+    asm.call_import(X16, imp_write);
+
+    // 3. _pthread_create(&tid, NULL, thread_entry, &shared_slot)
+    asm.emit(Inst::AddImm { width: Width::W64, rd: X0, rn: SP, imm12: 16, shift12: false });
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X1, imm16: 0, hw: 0 });
+    asm.adr_label(X2, thread_entry);
+    asm.load_data_addr(X3, shared_slot_off);
+    asm.call_import(X16, imp_pthread_create);
+    asm.cbnz_label(Width::W32, X0, fail_exit);
+
+    // _pthread_join(tid, NULL)
+    asm.emit(Inst::Ldr {
+        width: Width::W64,
+        rt: X0,
+        addr: MemAddr::UnsignedOffset { base: SP, offset: 16 },
+    });
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X1, imm16: 0, hw: 0 });
+    asm.call_import(X16, imp_pthread_join);
+    asm.cbnz_label(Width::W32, X0, fail_exit);
+
+    // Verify shared_slot == 0x12345678
+    asm.emit(Inst::Dmb { option: 0xB });
+    asm.load_data_addr(X1, shared_slot_off);
+    asm.emit(Inst::Ldr {
+        width: Width::W64,
+        rt: X2,
+        addr: MemAddr::UnsignedOffset { base: X1, offset: 0 },
+    });
+    asm.mov_imm64(X3, 0x1234_5678);
+    asm.emit(Inst::CmpReg { width: Width::W64, rn: X2, rm: X3 });
+    asm.b_cond_label(Cond::Ne, fail_exit);
+
+    // _write(1, msg_pthread_ok, msg_pthread_ok.len())
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X0, imm16: 1, hw: 0 });
+    asm.load_rodata_addr(X1, msg_pthread_ok_off);
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X2, imm16: msg_pthread_ok.len() as u16, hw: 0 });
+    asm.call_import(X16, imp_write);
+
+    // _exit(0)
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X0, imm16: 0, hw: 0 });
+    asm.call_import(X16, imp_exit);
+
+    // Failure path: _exit(1)
+    asm.bind(fail_exit);
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X0, imm16: 1, hw: 0 });
+    asm.call_import(X16, imp_exit);
+
+    // Silence unused imports if any
+    let _ = (X4, X5, X6, XZR);
+
+    let (code, relocs) = match asm.finish() {
+        Ok(pair) => pair,
+        Err(_) => return Vec::new(),
+    };
+    macho.set_text(code, relocs, entry_off);
+    match macho.emit() {
+        Ok(bytes) => bytes,
+        Err(_) => Vec::new(),
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut args = match env::try_args() {
+        Ok(a) => a,
+        Err(_) => return 2,
+    };
+    let _prog = args.next();
+    let out_path = match args.next() {
+        Some(p) => p,
+        None => return 2,
+    };
+    let bytes = build_hello_macho();
+    if bytes.is_empty() {
+        return 3;
+    }
+    match fs::write(out_path, bytes) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
