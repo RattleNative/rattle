@@ -85,6 +85,32 @@ pub fn link_program(
     link_calling(objects, declare_main(main_crate), limits, config, pool)
 }
 
+/// Links the crates' objects and the Windows runtime into a standalone PE32+ executable.
+#[never_panics]
+pub fn link_windows_program(
+    mut objects: Vec<Object>,
+    main_crate: &str,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    pool: &Pool,
+) -> Result<Rope, BuildError> {
+    let main = declare_main(main_crate);
+    let fills = fills::unproved(&[fills::holders(&objects, pool)])?;
+    let reserve = tables::stack_reserve();
+    let calls = system_calls::in_objects(&objects, pool);
+    objects.push(runtime::windows_object(main, &calls, &fills, config, reserve));
+    objects.push(tables::object(limits));
+    objects.push(byte_routines());
+
+    let linked = link::link_pe(&objects, pool);
+    let mut batches = Vec::new();
+    for object in objects {
+        batches.append(&mut object.into_batches());
+    }
+    parallel::leave(pool, batches);
+    linked.map_err(|error| BuildError::Link(error))
+}
+
 #[never_panics]
 pub(crate) fn link_calling(
     mut objects: Vec<Object>,

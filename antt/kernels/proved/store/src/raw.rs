@@ -56,11 +56,26 @@ pub struct Cells {
     clean: usize,
 }
 
-#[cfg(not(miri))]
+#[cfg(all(not(miri), unix))]
 unsafe extern "C" {
     fn mmap(at: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> usize;
     fn munmap(at: usize, len: usize) -> i32;
     fn madvise(at: usize, len: usize, advice: i32) -> i32;
+}
+
+#[cfg(all(not(miri), not(unix)))]
+unsafe fn mmap(_: usize, _: usize, _: i32, _: i32, _: i32, _: i64) -> usize {
+    usize::MAX
+}
+
+#[cfg(all(not(miri), not(unix)))]
+unsafe fn munmap(_: usize, _: usize) -> i32 {
+    -1
+}
+
+#[cfg(all(not(miri), not(unix)))]
+unsafe fn madvise(_: usize, _: usize, _: i32) -> i32 {
+    -1
 }
 
 /// Fresh memory at that address, or anywhere if it is 0. It replaces no mapping.

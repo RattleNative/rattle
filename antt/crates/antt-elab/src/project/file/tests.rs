@@ -126,6 +126,7 @@ fn a_child_further_down_may_be_called_prim() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_project_that_is_reached_by_two_ways_is_one_project() {
     let laid = Laid::new(
         "twice",
@@ -147,6 +148,7 @@ fn a_project_that_is_reached_by_two_ways_is_one_project() {
 
 /// As in a build's sandbox, where each file is a link that leads out and the folders are the sandbox's own.
 #[test]
+#[cfg(unix)]
 fn mounts_are_followed_from_where_a_linked_file_stands() {
     let app = r#"{"name": "app", "mounts": {"base": "../base"}}"#;
     let laid = Laid::new("sandbox", &[("out/app", app), ("out/base", BASE)]);
@@ -162,6 +164,7 @@ fn mounts_are_followed_from_where_a_linked_file_stands() {
 
 /// Links lead to a folder whose real path is too long for the system to give. As it is written, the path leads to another project.
 #[test]
+#[cfg(unix)]
 fn a_folder_with_no_real_path_is_refused() {
     use std::os::unix::fs::symlink;
     let files = [("app", BASE), ("q", r#"{"name": "q"}"#)];

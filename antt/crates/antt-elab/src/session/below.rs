@@ -367,8 +367,16 @@ impl Lower {
     /// Whether each of `folders` is still the one at its path. A step replaces its folder by a rename ([`put_the_parts`]), and a new folder cannot take the inode of one that is held open, so
     /// one that was replaced and made again is seen. `unheld`: the answer for one that could not be held open.
     pub(crate) fn folders_have_stayed(&self, unheld: bool) -> bool {
-        use std::os::unix::fs::MetadataExt as _;
-        let number = |it: std::fs::Metadata| (it.dev(), it.ino());
+        #[cfg(unix)]
+        let number = |it: std::fs::Metadata| {
+            use std::os::unix::fs::MetadataExt as _;
+            (it.dev(), it.ino())
+        };
+        #[cfg(windows)]
+        let number = |it: std::fs::Metadata| {
+            use std::os::windows::fs::MetadataExt as _;
+            (it.file_size(), it.creation_time(), it.last_write_time())
+        };
         (self.all.iter().zip(&*self.folders)).all(|(b, folder)| {
             let now = || std::fs::metadata(b.dir.join(CARRIED)).ok().map(number);
             let stayed =

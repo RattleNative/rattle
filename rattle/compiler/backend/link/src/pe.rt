@@ -1,0 +1,343 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes a standalone PE32+ (x86-64 Windows console) executable.
+//!
+//! Layout matches `link::section::Sizes` with both `FileAlignment` and `SectionAlignment` set to
+//! 4096 bytes, followed by a single `.idata` page placed virtually at `Marker::LocalsEnd`:
+//!
+//! | Section  | Rights | VirtualAddress | PointerToRawData | Contents                                        |
+//! |----------|--------|----------------|------------------|-------------------------------------------------|
+//! | `.rdata` | R      | `0x1000`       | `0x1000`         | `pointers` and `rodata`                         |
+//! | `.text`  | RX     | `text`         | `text`           | machine code                                    |
+//! | `.data`  | RW     | `data`         | `data`           | `variables`, then zero-filled bss/tables/locals |
+//! | `.idata` | RW     | `locals_end`   | `bss`            | IAT (at offset 0), IDT, ILT, and import names   |
+//!
+//! Static pointers inside `.data` are resolved by Rattle's startup routine using RIP-relative
+//! `Marker::LoadAddress`, so no PE `.reloc` section is required even with ASLR enabled.
+
+use crate::Rope;
+use crate::section::{PAGE_BYTES, Section, Sizes};
+
+const IMAGE_BASE: u64 = 0x0000_0001_4000_0000;
+const DOS_HEADER_BYTES: usize = 0x80;
+const PE_SIGNATURE: [u8; 4] = [b'P', b'E', 0, 0];
+
+const MACHINE_AMD64: u16 = 0x8664;
+const SECTION_COUNT: u16 = 4;
+const OPTIONAL_HEADER_BYTES: u16 = 240;
+const CHARACTERISTICS_EXE: u16 = 0x0022; // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+const MAGIC_PE32_PLUS: u16 = 0x020B;
+const SUBSYSTEM_WINDOWS_CUI: u16 = 3;
+const DLL_CHARACTERISTICS: u16 = 0x8160; // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE
+
+const STACK_RESERVE_BYTES: u64 = 32 * 1024 * 1024;
+const STACK_COMMIT_BYTES: u64 = 64 * 1024;
+const HEAP_RESERVE_BYTES: u64 = 1024 * 1024;
+const HEAP_COMMIT_BYTES: u64 = 4096;
+
+const SCN_RDATA: u32 = 0x4000_0040; // CNT_INITIALIZED_DATA | MEM_READ
+const SCN_TEXT: u32 = 0x6000_0020; // CNT_CODE | MEM_EXECUTE | MEM_READ
+const SCN_DATA: u32 = 0xC000_0040; // CNT_INITIALIZED_DATA | MEM_READ | MEM_WRITE
+
+const IAT_OFFSET: usize = 0x00;
+const IDT_OFFSET: usize = 0x80;
+const ILT_OFFSET: usize = 0xC0;
+const NAMES_OFFSET: usize = 0x140;
+const IAT_SLOTS: usize = 16;
+const IAT_BYTES: usize = IAT_SLOTS * 8; // 128 bytes
+const IDT_BYTES: usize = 3 * 20; // 60 bytes
+
+const KERNEL32_NAMES: [&str; 11] = [
+    "ExitProcess",
+    "GetStdHandle",
+    "WriteFile",
+    "ReadFile",
+    "VirtualAlloc",
+    "VirtualFree",
+    "CreateThread",
+    "SwitchToThread",
+    "QueryPerformanceCounter",
+    "QueryPerformanceFrequency",
+    "GetLastError",
+];
+
+const SYNCH_NAMES: [&str; 3] = [
+    "WaitOnAddress",
+    "WakeByAddressAll",
+    "WakeByAddressSingle",
+];
+
+/// Emits a PE32+ executable wrapping `body` (the joined `pointers`, `rodata`, `text`, and `data`
+/// sections starting at offset/RVA `PAGE_BYTES`).
+#[partial]
+pub fn write(sizes: &Sizes, entry: u64, body: Rope) -> Rope {
+    let idata_rva = sizes.locals_end() as u32;
+    let (idata_page, idata_used, import_dir_rva, import_dir_size) = build_idata(idata_rva);
+
+    let mut file = Rope::new();
+    file.push(first_page(
+        sizes,
+        entry,
+        idata_used,
+        import_dir_rva,
+        import_dir_size,
+    ));
+    file.append(body);
+    file.push(idata_page);
+    file
+}
+
+fn first_page(
+    sizes: &Sizes,
+    entry: u64,
+    idata_used: u32,
+    import_dir_rva: u32,
+    import_dir_size: u32,
+) -> Vec<u8> {
+    let text_rva = sizes.start(Section::Text) as u32;
+    let data_rva = sizes.start(Section::Data) as u32;
+    let bss_rva = sizes.start(Section::Bss) as u32;
+    let locals_end = sizes.locals_end() as u32;
+    let page = PAGE_BYTES as u32;
+
+    let mut out = Vec::with_capacity(PAGE_BYTES as usize);
+
+    // DOS Header (padded to e_lfanew = 0x80).
+    out.push(b'M');
+    out.push(b'Z');
+    out.resize(0x3C, 0);
+    put_u32(&mut out, DOS_HEADER_BYTES as u32);
+    out.resize(DOS_HEADER_BYTES, 0);
+
+    // PE Signature.
+    out.extend_from_slice(&PE_SIGNATURE);
+
+    // COFF File Header (20 bytes).
+    put_u16(&mut out, MACHINE_AMD64);
+    put_u16(&mut out, SECTION_COUNT);
+    put_u32(&mut out, 0); // TimeDateStamp
+    put_u32(&mut out, 0); // PointerToSymbolTable
+    put_u32(&mut out, 0); // NumberOfSymbols
+    put_u16(&mut out, OPTIONAL_HEADER_BYTES);
+    put_u16(&mut out, CHARACTERISTICS_EXE);
+
+    // PE32+ Optional Header (240 bytes).
+    put_u16(&mut out, MAGIC_PE32_PLUS);
+    out.push(14); // MajorLinkerVersion
+    out.push(0); // MinorLinkerVersion
+    put_u32(&mut out, data_rva - text_rva); // SizeOfCode
+    put_u32(&mut out, (text_rva - page) + (bss_rva - data_rva) + page); // SizeOfInitializedData
+    put_u32(&mut out, locals_end - bss_rva); // SizeOfUninitializedData
+    put_u32(&mut out, entry as u32); // AddressOfEntryPoint
+    put_u32(&mut out, text_rva); // BaseOfCode
+    put_u64(&mut out, IMAGE_BASE);
+    put_u32(&mut out, page); // SectionAlignment
+    put_u32(&mut out, page); // FileAlignment
+    put_u16(&mut out, 6); // MajorOperatingSystemVersion
+    put_u16(&mut out, 0); // MinorOperatingSystemVersion
+    put_u16(&mut out, 0); // MajorImageVersion
+    put_u16(&mut out, 0); // MinorImageVersion
+    put_u16(&mut out, 6); // MajorSubsystemVersion
+    put_u16(&mut out, 0); // MinorSubsystemVersion
+    put_u32(&mut out, 0); // Win32VersionValue
+    put_u32(&mut out, locals_end + page); // SizeOfImage
+    put_u32(&mut out, page); // SizeOfHeaders
+    put_u32(&mut out, 0); // CheckSum
+    put_u16(&mut out, SUBSYSTEM_WINDOWS_CUI);
+    put_u16(&mut out, DLL_CHARACTERISTICS);
+    put_u64(&mut out, STACK_RESERVE_BYTES);
+    put_u64(&mut out, STACK_COMMIT_BYTES);
+    put_u64(&mut out, HEAP_RESERVE_BYTES);
+    put_u64(&mut out, HEAP_COMMIT_BYTES);
+    put_u32(&mut out, 0); // LoaderFlags
+    put_u32(&mut out, 16); // NumberOfRvaAndSizes
+
+    // 16 Data Directories.
+    for index in 0..16u32 {
+        if index == 1 {
+            put_u32(&mut out, import_dir_rva);
+            put_u32(&mut out, import_dir_size);
+        } else if index == 12 {
+            put_u32(&mut out, locals_end);
+            put_u32(&mut out, IAT_BYTES as u32);
+        } else {
+            put_u32(&mut out, 0);
+            put_u32(&mut out, 0);
+        }
+    }
+
+    // 4 Section Headers (each 40 bytes).
+    write_section(
+        &mut out,
+        b".rdata\0\0",
+        text_rva - page,
+        page,
+        text_rva - page,
+        page,
+        SCN_RDATA,
+    );
+    write_section(
+        &mut out,
+        b".text\0\0\0",
+        data_rva - text_rva,
+        text_rva,
+        data_rva - text_rva,
+        text_rva,
+        SCN_TEXT,
+    );
+    write_section(
+        &mut out,
+        b".data\0\0\0",
+        locals_end - data_rva,
+        data_rva,
+        bss_rva - data_rva,
+        data_rva,
+        SCN_DATA,
+    );
+    write_section(
+        &mut out,
+        b".idata\0\0",
+        idata_used,
+        locals_end,
+        page,
+        bss_rva,
+        SCN_DATA,
+    );
+
+    out.resize(PAGE_BYTES as usize, 0);
+    out
+}
+
+fn build_idata(idata_rva: u32) -> (Vec<u8>, u32, u32, u32) {
+    let mut page = vec![0u8; PAGE_BYTES as usize];
+    let mut cursor = NAMES_OFFSET;
+
+    let dll0_rva = idata_rva + cursor as u32;
+    cursor = write_cstr(&mut page, cursor, "KERNEL32.dll");
+    let dll1_rva = idata_rva + cursor as u32;
+    cursor = write_cstr(&mut page, cursor, "api-ms-win-core-synch-l1-2-0.dll");
+    if cursor % 2 != 0 {
+        cursor += 1;
+    }
+
+    // DLL 0 entries -> IAT slots 0..10 (slot 11 stays 0).
+    let mut slot = 0usize;
+    for name in &KERNEL32_NAMES {
+        let hint_rva = idata_rva + cursor as u32;
+        cursor = write_hint_name(&mut page, cursor, name);
+        set_u64(&mut page, IAT_OFFSET + slot * 8, hint_rva as u64);
+        set_u64(&mut page, ILT_OFFSET + slot * 8, hint_rva as u64);
+        slot += 1;
+    }
+
+    // DLL 1 entries -> IAT slots 12..14 (slot 15 stays 0).
+    slot = 12;
+    for name in &SYNCH_NAMES {
+        let hint_rva = idata_rva + cursor as u32;
+        cursor = write_hint_name(&mut page, cursor, name);
+        set_u64(&mut page, IAT_OFFSET + slot * 8, hint_rva as u64);
+        set_u64(&mut page, ILT_OFFSET + slot * 8, hint_rva as u64);
+        slot += 1;
+    }
+
+    // Import Descriptor 0 (KERNEL32.dll).
+    write_import_descriptor(
+        &mut page,
+        IDT_OFFSET,
+        idata_rva + ILT_OFFSET as u32,
+        dll0_rva,
+        idata_rva + IAT_OFFSET as u32,
+    );
+    // Import Descriptor 1 (api-ms-win-core-synch-l1-2-0.dll).
+    write_import_descriptor(
+        &mut page,
+        IDT_OFFSET + 20,
+        idata_rva + (ILT_OFFSET + 12 * 8) as u32,
+        dll1_rva,
+        idata_rva + (IAT_OFFSET + 12 * 8) as u32,
+    );
+    // Descriptor 2 is already zeroed.
+
+    (
+        page,
+        cursor as u32,
+        idata_rva + IDT_OFFSET as u32,
+        IDT_BYTES as u32,
+    )
+}
+
+fn write_section(
+    out: &mut Vec<u8>,
+    name: &[u8],
+    virtual_size: u32,
+    virtual_address: u32,
+    raw_size: u32,
+    raw_pointer: u32,
+    characteristics: u32,
+) {
+    out.extend_from_slice(name);
+    put_u32(out, virtual_size);
+    put_u32(out, virtual_address);
+    put_u32(out, raw_size);
+    put_u32(out, raw_pointer);
+    put_u32(out, 0); // PointerToRelocations
+    put_u32(out, 0); // PointerToLinenumbers
+    put_u16(out, 0); // NumberOfRelocations
+    put_u16(out, 0); // NumberOfLinenumbers
+    put_u32(out, characteristics);
+}
+
+fn write_import_descriptor(
+    page: &mut [u8],
+    offset: usize,
+    ilt_rva: u32,
+    name_rva: u32,
+    iat_rva: u32,
+) {
+    set_u32(page, offset, ilt_rva);
+    set_u32(page, offset + 4, 0);
+    set_u32(page, offset + 8, 0);
+    set_u32(page, offset + 12, name_rva);
+    set_u32(page, offset + 16, iat_rva);
+}
+
+fn write_cstr(page: &mut [u8], offset: usize, text: &str) -> usize {
+    let bytes = text.as_bytes();
+    page[offset..offset + bytes.len()].copy_from_slice(bytes);
+    page[offset + bytes.len()] = 0;
+    offset + bytes.len() + 1
+}
+
+fn write_hint_name(page: &mut [u8], offset: usize, name: &str) -> usize {
+    // 2-byte zero hint, then NUL-terminated ASCII name, padded to 2-byte alignment.
+    page[offset] = 0;
+    page[offset + 1] = 0;
+    let end = write_cstr(page, offset + 2, name);
+    if end % 2 != 0 {
+        end + 1
+    } else {
+        end
+    }
+}
+
+fn put_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn set_u32(page: &mut [u8], offset: usize, value: u32) {
+    page[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn set_u64(page: &mut [u8], offset: usize, value: u64) {
+    page[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}

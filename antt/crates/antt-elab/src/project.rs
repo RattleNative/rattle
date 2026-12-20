@@ -1363,6 +1363,7 @@ mod tests {
     /// [`Project::modules_of`] says of each path what [`Project::module_of`] says of it by itself: in two libraries, in a
     /// folder and through a link to that folder, and outside every library.
     #[test]
+    #[cfg(unix)]
     fn the_modules_of_many_paths_are_those_of_each() {
         let dir = std::env::temp_dir().join(format!("antt-project-many-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

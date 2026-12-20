@@ -39,6 +39,7 @@ mod slots;
 mod thread;
 mod vdso;
 mod wanted;
+mod windows;
 
 use assembler::{Address, Assembler, Instruction, Register, Source, Width};
 use base::{ItemId, Name};
@@ -123,6 +124,17 @@ pub fn unproved_object(
         ),
     };
     with_start(main, calls, fills, start, tables, reserve)
+}
+
+/// The same for a standalone x86-64 Windows PE32+ executable.
+pub fn windows_object(
+    main: Declaration,
+    calls: &Calls,
+    fills: &Fills,
+    defaults: RuntimeConfig,
+    reserve: u32,
+) -> Object {
+    windows::object(main, calls, fills, defaults, reserve)
 }
 
 /// At least a page. The linker refuses a size that is too large.

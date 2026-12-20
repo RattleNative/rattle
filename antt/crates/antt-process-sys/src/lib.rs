@@ -9,13 +9,23 @@
 
 /// End this process NOW with `code`: no destructors, no atexit handlers, no flushing beyond what
 /// the caller did. For a thread that must end the whole process (the watcher of what the process holds).
+#[cfg(unix)]
 pub fn exit_now(code: u8) -> ! {
     // SAFETY: _exit never returns and touches no Rust state.
     unsafe { libc::_exit(i32::from(code)) }
 }
 
+/// End this process NOW with `code`: no destructors, no atexit handlers, no flushing beyond what
+/// the caller did. For a thread that must end the whole process (the watcher of what the process holds).
+#[cfg(windows)]
+pub fn exit_now(code: u8) -> ! {
+    // SAFETY: ExitProcess never returns and touches no Rust state.
+    unsafe { win::ExitProcess(u32::from(code)) }
+}
+
 /// Install `handler` for `sig` (SIG_IGN, SIG_DFL or a function), asserting in debug builds that the
 /// kernel accepted it.
+#[cfg(unix)]
 fn set_signal(sig: libc::c_int, handler: libc::sighandler_t) {
     // SAFETY: signal(2) with a valid disposition; installing one has no memory preconditions
     // (what a HANDLER may do is argued where the handler is defined).
@@ -43,6 +53,7 @@ fn set_signal(sig: libc::c_int, handler: libc::sighandler_t) {
 /// two apart.
 ///
 /// Forked children inherit the handler, and the forking thread's `errno`. Call it once; a second call changes nothing.
+#[cfg(unix)]
 pub fn exit_where_memory_ran_out(code: u8, says: &'static str) {
     static ENDS: std::sync::OnceLock<(u8, &'static str)> = std::sync::OnceLock::new();
     if ENDS.set((code, says)).is_err() {
@@ -71,6 +82,10 @@ pub fn exit_where_memory_ran_out(code: u8, says: &'static str) {
     );
 }
 
+/// On Windows Rust's OOM abort does not signal `errno == ENOMEM` over `SIGABRT`, so this is a no-op.
+#[cfg(windows)]
+pub fn exit_where_memory_ran_out(_code: u8, _says: &'static str) {}
+
 /// From now on the system gives this process no transparent huge pages, even where its allocator asks for them.
 /// Children inherit this. Where the system refuses the call, or is not Linux, nothing changes.
 pub fn no_huge_pages() {
@@ -83,14 +98,23 @@ pub fn no_huge_pages() {
 }
 
 /// Whether another process group is in the foreground of standard error's terminal.
+#[cfg(unix)]
 pub fn is_a_background_job() -> bool {
     // SAFETY: both calls take and return plain numbers and touch no memory of ours.
     let (in_front, own) = unsafe { (libc::tcgetpgrp(libc::STDERR_FILENO), libc::getpgrp()) };
     in_front != -1 && in_front != own
 }
 
+/// Whether another process group is in the foreground of standard error's terminal.
+/// Windows has no POSIX job-control process groups.
+#[cfg(windows)]
+pub fn is_a_background_job() -> bool {
+    false
+}
+
 /// Whether a process with this id exists right now (`kill(pid, 0)`: no signal is sent). A process
 /// of another user's counts as existing (EPERM).
+#[cfg(unix)]
 pub fn pid_alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
@@ -101,4 +125,46 @@ pub fn pid_alive(pid: u32) -> bool {
     // SAFETY: kill with signal 0 performs only the existence and permission check.
     let r = unsafe { libc::kill(pid, 0) };
     r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Whether a process with this id exists right now. A process that we may not query counts as
+/// existing (`ERROR_ACCESS_DENIED`).
+#[cfg(windows)]
+pub fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: OpenProcess only takes scalar arguments and returns a handle or null.
+    let handle = unsafe { win::OpenProcess(win::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        // SAFETY: GetLastError has no preconditions.
+        return unsafe { win::GetLastError() } == win::ERROR_ACCESS_DENIED;
+    }
+    let mut exit_code: u32 = 0;
+    // SAFETY: `handle` is valid and non-null, and `exit_code` points to writable stack storage.
+    let ok = unsafe { win::GetExitCodeProcess(handle, &mut exit_code) };
+    // SAFETY: `handle` was returned by OpenProcess above and is closed exactly once here.
+    unsafe { win::CloseHandle(handle) };
+    ok != 0 && exit_code == win::STILL_ACTIVE
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+
+    pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    pub const ERROR_ACCESS_DENIED: u32 = 5;
+    pub const STILL_ACTIVE: u32 = 259;
+
+    unsafe extern "system" {
+        pub fn ExitProcess(exit_code: u32) -> !;
+        pub fn OpenProcess(
+            desired_access: u32,
+            inherit_handle: i32,
+            process_id: u32,
+        ) -> *mut c_void;
+        pub fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
+        pub fn CloseHandle(object: *mut c_void) -> i32;
+        pub fn GetLastError() -> u32;
+    }
 }

@@ -150,7 +150,14 @@ struct Group {
 
 /// Reads `file` from its start into `text`, and says how many bytes came.
 fn said(file: &File, text: &mut [u8]) -> Option<usize> {
-    std::os::unix::fs::FileExt::read_at(file, text, 0).ok()
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_at(file, text, 0).ok()
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::FileExt::seek_read(file, text, 0).ok()
+    }
 }
 
 fn number(file: &File) -> Option<u64> {

@@ -448,10 +448,11 @@ fn build_stamp() -> &'static (String, Option<String>) {
     })
 }
 
-/// The running executable's build id, in hex: the linker's own hash of the file it wrote, kept in
-/// a note inside the file ([`build_id_of`]). Read from the file the process was started from:
-/// `/proc/self/exe` opens that file even after a rebuild has put another at its path. `Err`: why
-/// there is none to read, and what to do about it.
+/// The running executable's build id, in hex: on Linux, the linker's own hash of the file it
+/// wrote, kept in a note inside the file ([`build_id_of`]), read from `/proc/self/exe` so it
+/// survives replacement at its path; on macOS, the 64-bit Mach-O `LC_UUID`; on Windows, the
+/// SHA-256 of the running executable. `Err`: why there is none to read, and what to do about it.
+#[cfg(target_os = "linux")]
 fn linker_build_id() -> Result<String, String> {
     let mut exe = std::fs::File::open("/proc/self/exe").map_err(|e| {
         format!("it cannot open its own executable to read the build id (/proc/self/exe: {e}). antt finds its executable through /proc, as on Linux: on a system without it there is no cache")
@@ -461,10 +462,91 @@ fn linker_build_id() -> Result<String, String> {
     })
 }
 
+#[cfg(target_os = "macos")]
+fn linker_build_id() -> Result<String, String> {
+    let path = std::env::current_exe()
+        .map_err(|e| format!("it cannot locate its own executable to read LC_UUID ({e})"))?;
+    let mut exe = std::fs::File::open(&path)
+        .map_err(|e| format!("it cannot open its own executable to read LC_UUID ({e})"))?;
+    mach_o_uuid_of(&mut exe).ok_or_else(|| {
+        "its executable has no LC_UUID that antt can read from a 64-bit little-endian Mach-O file"
+            .to_string()
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn linker_build_id() -> Result<String, String> {
+    let path = std::env::current_exe()
+        .map_err(|e| format!("it cannot locate its own executable to hash ({e})"))?;
+    let mut exe = std::fs::File::open(&path)
+        .map_err(|e| format!("it cannot open its own executable to hash ({e})"))?;
+    let mut hasher = antt_bytes::hash::Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match std::io::Read::read(&mut exe, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                return Err(format!(
+                    "it cannot read its own executable to hash ({e})"
+                ));
+            }
+        }
+    }
+    Ok(hasher.finish().to_hex())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn linker_build_id() -> Result<String, String> {
+    Err("this platform has no executable build-id reader configured for antt's cache".to_string())
+}
+
+/// The `LC_UUID` load command of a 64-bit little-endian Mach-O file, in hex.
+#[cfg(target_os = "macos")]
+fn mach_o_uuid_of(file: &mut (impl std::io::Read + std::io::Seek)) -> Option<String> {
+    use std::io::SeekFrom;
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const LC_UUID: u32 = 0x1b;
+    let u32_at =
+        |b: &[u8], at: usize| Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?));
+    let mut head = [0u8; 32];
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.read_exact(&mut head).ok()?;
+    if u32_at(&head, 0)? != MH_MAGIC_64 {
+        return None;
+    }
+    let ncmds = usize::from(u16::try_from(u32_at(&head, 16)?).ok()?);
+    let sizeofcmds = usize::try_from(u32_at(&head, 20)?).ok()?;
+    if sizeofcmds > 16 << 20 {
+        return None;
+    }
+    let mut cmds = vec![0u8; sizeofcmds];
+    file.read_exact(&mut cmds).ok()?;
+    let mut p = 0;
+    for _ in 0..ncmds {
+        let (cmd, cmdsize) = (u32_at(&cmds, p)?, u32_at(&cmds, p + 4)? as usize);
+        if cmdsize < 8 {
+            return None;
+        }
+        let next = p.checked_add(cmdsize)?;
+        if next > cmds.len() {
+            return None;
+        }
+        if cmd == LC_UUID && cmdsize == 24 {
+            let uuid = &cmds[p + 8..p + 24];
+            return Some(uuid.iter().map(|b| format!("{b:02x}")).collect());
+        }
+        p = next;
+    }
+    None
+}
+
 /// The GNU build id of a 64-bit little-endian ELF file, in hex; `None` for any other file, for one
 /// linked without a build id, and for one whose headers do not hold together. It is the note
 /// named `GNU` of type 3 in a `PT_NOTE` segment. Three reads where the first such segment holds it:
 /// the file header, the table of program headers, the segment.
+#[cfg(any(target_os = "linux", test))]
 fn build_id_of(file: &mut (impl std::io::Read + std::io::Seek)) -> Option<String> {
     use std::io::SeekFrom;
     let u16_at =
@@ -519,6 +601,7 @@ fn build_id_of(file: &mut (impl std::io::Read + std::io::Seek)) -> Option<String
 
 /// The build id among `notes`. Each note has the lengths of its name and its contents and its type, four bytes each,
 /// then the name and the contents, each followed by padding up to an offset that is a multiple of `to`.
+#[cfg(any(target_os = "linux", test))]
 fn build_id_among(notes: &[u8], to: usize) -> Option<String> {
     const NT_GNU_BUILD_ID: usize = 3;
     let u32_at =

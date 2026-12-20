@@ -3,7 +3,7 @@
 
 //! What each step reads and writes.
 
-use crate::arguments::{Arguments, has_name};
+use crate::arguments::{Arguments, Target, has_name};
 use crate::disk::Summed;
 use crate::header::Kind;
 use crate::stored::{self, Input};
@@ -208,6 +208,9 @@ pub fn link_inputs(
     pool: &Pool,
 ) -> Result<(), String> {
     if let Some(path) = arguments.image {
+        if arguments.target == Target::X86_64Windows {
+            return Err(String::from("error: `--image` is not yet supported for `--target x86_64-windows`"));
+        }
         return link_hosted(arguments, path, stored::load_whole(inputs, pool)?, pool);
     }
     check_needs_no_image(&stored::load_crossings(&inputs, pool)?)?;
@@ -217,9 +220,12 @@ pub fn link_inputs(
     parallel::leave(pool, inputs);
 
     let (limits, config) = (arguments.limits, arguments.runtime());
-    let program = codegen::link_program(needed, arguments.crate_name, limits, config, pool).map_err(
-        |error| link_error(arguments, &error),
-    )?;
+    let program = if arguments.target == Target::X86_64Windows {
+        codegen::link_windows_program(needed, arguments.crate_name, limits, config, pool)
+    } else {
+        codegen::link_program(needed, arguments.crate_name, limits, config, pool)
+    }
+    .map_err(|error| link_error(arguments, &error))?;
 
     let outcome = disk::write_executable(arguments.output, &program);
     parallel::leave(pool, program.into_runs());

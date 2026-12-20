@@ -25,6 +25,7 @@ mod elf;
 mod layout;
 mod locals;
 mod parts;
+mod pe;
 mod reach;
 mod recent;
 mod references;
@@ -113,4 +114,40 @@ fn write(objects: &[Object], layout: &Layout<'_>, pool: &Pool) -> Result<Rope, E
     let symbols = elf::SymbolTable::new(layout, pool)?;
     let entry = layout.address(Symbol::Runtime(Runtime::Start));
     Ok(elf::write(layout.sizes(), entry, body, symbols, pool))
+}
+
+/// Makes a standalone PE32+ executable for x86-64 Windows that starts at `Runtime::Start`.
+#[partial]
+pub fn link_pe(objects: &[Object], pool: &Pool) -> Result<Rope, Error> {
+    let layout = Layout::new_in(objects, pool)?;
+    if reach::is_small(&layout) {
+        return write_pe(objects, &layout, pool);
+    }
+
+    let larger = stubs::added(objects, pool);
+    write_pe(&larger, &Layout::new_in(&larger, pool)?, pool)
+}
+
+#[partial]
+fn write_pe(objects: &[Object], layout: &Layout<'_>, pool: &Pool) -> Result<Rope, Error> {
+    if !layout.defines(Symbol::Runtime(Runtime::Start)) {
+        return Err(Error::NoStart);
+    }
+    let Parts {
+        pointers,
+        rodata,
+        text,
+        variables,
+    } = Parts::new(objects, layout, pool)?;
+    reach::check(objects, layout)?;
+
+    let body = elf::join_sections(
+        layout.sizes(),
+        contents::joined(pointers),
+        contents::joined(rodata),
+        contents::joined(text),
+        contents::joined(variables),
+    );
+    let entry = layout.address(Symbol::Runtime(Runtime::Start));
+    Ok(pe::write(layout.sizes(), entry, body))
 }
