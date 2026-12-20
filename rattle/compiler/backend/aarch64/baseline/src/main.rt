@@ -1,0 +1,56 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Standalone CLI: `rattle-arm64 [--crate-name NAME] INPUT.mir... OUTPUT_MACH_O`.
+
+#![targets("x86_64-linux")]
+
+use aarch64_baseline::compile_mir_files;
+use std::env;
+use std::io::Write;
+
+fn print_err(msg: &str) {
+    let _ = std::io::stderr().write_all(format!("{msg}\n").as_bytes());
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut args = match env::try_args() {
+        Ok(a) => a,
+        Err(_) => {
+            print_err("error: failed to read command-line arguments");
+            return 2;
+        }
+    };
+    let _prog = args.next();
+
+    let mut crate_name = String::from("prog");
+    let mut positional = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "--crate-name" {
+            match args.next() {
+                Some(name) => crate_name = name,
+                None => {
+                    print_err("error: `--crate-name` requires a value");
+                    return 2;
+                }
+            }
+        } else {
+            positional.push(arg);
+        }
+    }
+
+    if positional.len() < 2 {
+        print_err("usage: rattle-arm64 [--crate-name NAME] INPUT.mir... OUTPUT_MACH_O");
+        return 2;
+    }
+
+    let output = positional.pop().unwrap();
+    match compile_mir_files(&positional, &output, &crate_name) {
+        Ok(()) => 0,
+        Err(msg) => {
+            print_err(&msg);
+            1
+        }
+    }
+}

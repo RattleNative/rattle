@@ -207,6 +207,31 @@ pub fn link_inputs(
     inputs: Vec<Input>,
     pool: &Pool,
 ) -> Result<(), String> {
+    if let Some(dll_name) = arguments.win_dll {
+        if arguments.target != Target::X86_64Windows {
+            return Err(String::from("error: `--win-dll` requires `--target x86_64-windows`"));
+        }
+        let objects = stored::load_whole(inputs, pool)?;
+        let (objects, dll_symbols) =
+            adapters::add_windows(objects, arguments.limits, link::PE_DLL_FIRST_SLOT)
+                .map_err(|error| format!("error: {}", messages::adapter_error(&error)))?;
+        let main = ItemId::root(arguments.crate_name).child("main");
+        let needed = pruned(objects, vec![main], pool);
+        let (limits, config) = (arguments.limits, arguments.runtime());
+        let program = codegen::link_windows_program_with_dll(
+            needed,
+            arguments.crate_name,
+            Some((dll_name, &dll_symbols)),
+            limits,
+            config,
+            pool,
+        )
+        .map_err(|error| link_error(arguments, &error))?;
+
+        let outcome = disk::write_executable(arguments.output, &program);
+        parallel::leave(pool, program.into_runs());
+        return outcome;
+    }
     if let Some(path) = arguments.image {
         if arguments.target == Target::X86_64Windows {
             return Err(String::from("error: `--image` is not yet supported for `--target x86_64-windows`"));

@@ -1,0 +1,360 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! AAPCS64 frame layout, local homes, and internal calling convention
+//! backed by `layout::Types` and `layout::Shape`.
+
+use layout::{Concrete, Environment, Layout, Shape, Types, View};
+use mir::{Body, Function, IntTy, Statement, Ty};
+
+/// Maximum number of scalar/pointer arguments passed in registers `x0..x7`.
+pub const MAX_REG_ARGS: usize = 8;
+
+/// Round `value` up to a multiple of `align` (treats 0 as 1).
+pub fn align_up(value: u64, align: u64) -> u64 {
+    let a = if align == 0 { 1 } else { align };
+    let rem = value % a;
+    if rem == 0 {
+        value
+    } else {
+        value + (a - rem)
+    }
+}
+
+/// Byte width of a scalar MIR integer type.
+pub fn int_bytes(int: IntTy) -> u64 {
+    match int {
+        IntTy::U8 | IntTy::I8 => 1,
+        IntTy::U16 | IntTy::I16 => 2,
+        IntTy::U32 | IntTy::I32 => 4,
+        IntTy::U64 | IntTy::I64 => 8,
+        IntTy::U128 | IntTy::I128 => 16,
+    }
+}
+
+/// How a single value is passed across the internal AArch64 calling convention.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PassMode {
+    /// Zero-sized value: nothing is passed or returned.
+    Zero,
+    /// Passed directly in one general-purpose register (`1..=8` bytes).
+    Reg,
+    /// Passed by pointer to caller-allocated memory (`> 8` bytes).
+    Indirect,
+}
+
+/// How a return value is passed across the internal AArch64 calling convention.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReturnMode {
+    /// Zero-sized value: nothing is returned.
+    Zero,
+    /// Returned in `x0` (`1..=8` bytes).
+    OneReg,
+    /// Returned in `x0:x1` (`9..=16` bytes).
+    TwoRegs,
+    /// Returned via hidden pointer passed in `x8` (`> 16` bytes).
+    Indirect,
+}
+
+/// Parameter passing classification for one parameter.
+#[derive(Clone, Copy)]
+pub struct ParamAbi {
+    pub ty: Concrete,
+    pub size: u64,
+    pub align: u64,
+    pub mode: PassMode,
+    /// `Some(reg_index)` (`0..8`) if passed in `x0..x7`, `None` if passed on stack or ZST.
+    pub reg: Option<usize>,
+    /// Positive byte offset above `x29` (`fp`) if passed on stack (`>= 16`).
+    pub stack_off: u64,
+}
+
+/// Stack home slot for a local or `WithStorage` allocation, relative to `x29` (`fp`).
+#[derive(Clone, Copy)]
+pub struct LocalSlot {
+    pub ty: Concrete,
+    pub size: u64,
+    pub align: u64,
+    /// Positive byte distance BELOW `x29` (address is `x29 - fp_offset`).
+    pub fp_offset: u64,
+}
+
+/// Complete frame and calling-convention layout for one concrete function instance.
+#[derive(Drop)]
+pub struct FuncAbi {
+    pub params: Vec<ParamAbi>,
+    pub result_ty: Concrete,
+    pub result_size: u64,
+    pub result_align: u64,
+    pub result_mode: ReturnMode,
+    /// Home slots for all locals (`0..params.len() + variables.len()`).
+    pub locals: Vec<LocalSlot>,
+    /// Stack slots reserved for each `WithStorage` statement in pre-order traversal.
+    pub storage_slots: Vec<LocalSlot>,
+    /// Saved `x8` (hidden sret pointer) home offset below `x29`, if `result_mode == ReturnMode::Indirect`.
+    pub sret_fp_offset: Option<u64>,
+    /// Scratch buffer offset below `x29` for temporary aggregate construction/returns/calls.
+    pub scratch_fp_offset: u64,
+    /// Total frame size below `x29` (always a multiple of 16 bytes).
+    pub frame_size: u64,
+}
+
+pub fn pass_mode_for_size(size: u64) -> PassMode {
+    if size == 0 {
+        PassMode::Zero
+    } else if size <= 8 {
+        PassMode::Reg
+    } else {
+        PassMode::Indirect
+    }
+}
+
+pub fn return_mode_for_size(size: u64) -> ReturnMode {
+    if size == 0 {
+        ReturnMode::Zero
+    } else if size <= 8 {
+        ReturnMode::OneReg
+    } else if size <= 16 {
+        ReturnMode::TwoRegs
+    } else {
+        ReturnMode::Indirect
+    }
+}
+
+/// Determine whether a concrete type is a signed integer scalar.
+pub fn is_signed_scalar(types: &Types<'_>, ty: Concrete) -> bool {
+    match types.view(ty) {
+        View::Scalar(Ty::Isize) => true,
+        View::Scalar(Ty::Int(int)) => int.is_signed(),
+        _ => false,
+    }
+}
+
+/// Determine the scalar byte size if `ty` is a scalar integer/bool/ptr/unit.
+pub fn scalar_size(types: &Types<'_>, ty: Concrete) -> Option<u64> {
+    match types.view(ty) {
+        View::Scalar(Ty::Unit) => Some(0),
+        View::Scalar(Ty::Bool) => Some(1),
+        View::Scalar(Ty::Usize | Ty::Isize | Ty::RawPointer | Ty::NonNull) => Some(8),
+        View::Scalar(Ty::Int(int)) => Some(int_bytes(int)),
+        View::Scalar(Ty::Float(fmt) | Ty::MaybeNan(fmt)) => match fmt {
+            mir::Format::Binary32 => Some(4),
+            mir::Format::Binary64 => Some(8),
+        },
+        _ => None,
+    }
+}
+
+/// Look up layout of `ty`, recording an error message on failure.
+pub fn layout_of(types: &mut Types<'_>, ty: Concrete) -> Result<Layout, String> {
+    types
+        .layout(ty)
+        .map_err(|_| String::from("error: failed to compute layout for MIR type"))
+}
+
+/// Compute `ParamAbi` list and `ReturnMode` for a function signature (shared by caller and callee).
+pub fn compute_sig_abi(
+    types: &mut Types<'_>,
+    param_tys: &[Concrete],
+    result_ty: Concrete,
+) -> Result<(Vec<ParamAbi>, Layout, ReturnMode), String> {
+    let mut params = Vec::new();
+    let mut next_reg = 0usize;
+    let mut next_stack = 16u64; // above saved FP/LR at [x29, #0..16]
+
+    let mut i = 0;
+    while i < param_tys.len() {
+        let ty = param_tys[i];
+        let lay = layout_of(types, ty)?;
+        let mode = pass_mode_for_size(lay.size());
+        let (reg, stack_off) = match mode {
+            PassMode::Zero => (None, 0),
+            PassMode::Reg | PassMode::Indirect => {
+                if next_reg < MAX_REG_ARGS {
+                    let r = next_reg;
+                    next_reg += 1;
+                    (Some(r), 0)
+                } else {
+                    let off = next_stack;
+                    next_stack += 8;
+                    (None, off)
+                }
+            }
+        };
+        params.push(ParamAbi {
+            ty,
+            size: lay.size(),
+            align: lay.align(),
+            mode,
+            reg,
+            stack_off,
+        });
+        i += 1;
+    }
+
+    let ret_lay = layout_of(types, result_ty)?;
+    let ret_mode = return_mode_for_size(ret_lay.size());
+    Ok((params, ret_lay, ret_mode))
+}
+
+fn alloc_slot(cursor: &mut u64, size: u64, align: u64) -> u64 {
+    let a = if align == 0 { 1 } else { align };
+    let alloc_size = if size == 0 { 0 } else { size };
+    let next = align_up(*cursor + alloc_size, a);
+    *cursor = next;
+    next
+}
+
+fn scan_storage(
+    body: Body<'_>,
+    env: &Environment,
+    types: &mut Types<'_>,
+    cursor: &mut u64,
+    slots: &mut Vec<LocalSlot>,
+) -> Result<(), String> {
+    let mut it = body;
+    while let Some(stmt) = it.next() {
+        match stmt {
+            Statement::WithStorage(_local, ty, inner) => {
+                let cty = env
+                    .resolve(ty)
+                    .map_err(|_| String::from("error: unresolved type in WithStorage"))?;
+                let lay = layout_of(types, cty)?;
+                // Always align stack storage to at least 8 bytes (and natural alignment if larger).
+                let a = if lay.align() < 8 { 8 } else { lay.align() };
+                let fp_off = alloc_slot(cursor, lay.size(), a);
+                slots.push(LocalSlot {
+                    ty: cty,
+                    size: lay.size(),
+                    align: lay.align(),
+                    fp_offset: fp_off,
+                });
+                scan_storage(inner, env, types, cursor, slots)?;
+            }
+            Statement::WithWitness(_, _, _, _, inner)
+            | Statement::Block(inner)
+            | Statement::Loop(inner) => {
+                scan_storage(inner, env, types, cursor, slots)?;
+            }
+            Statement::Cond(_, t, f) => {
+                scan_storage(t, env, types, cursor, slots)?;
+                scan_storage(f, env, types, cursor, slots)?;
+            }
+            Statement::Switch(_, arms, otherwise) => {
+                let mut ait = arms;
+                while let Some(arm) = ait.next() {
+                    scan_storage(arm.body, env, types, cursor, slots)?;
+                }
+                scan_storage(otherwise, env, types, cursor, slots)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Compute the full frame layout for one concrete function instantiation.
+pub fn compute_func_abi(
+    func: &Function<'_>,
+    env: &Environment,
+    types: &mut Types<'_>,
+) -> Result<FuncAbi, String> {
+    let mut param_tys = Vec::new();
+    let mut pit = func.parameters.clone();
+    while let Some(ty) = pit.next() {
+        let cty = env
+            .resolve(ty)
+            .map_err(|_| String::from("error: unresolved parameter type"))?;
+        param_tys.push(cty);
+    }
+    let result_ty = env
+        .resolve(func.result)
+        .map_err(|_| String::from("error: unresolved return type"))?;
+
+    let (params, ret_lay, result_mode) = compute_sig_abi(types, &param_tys, result_ty)?;
+
+    let mut cursor = 0u64;
+
+    // Reserve hidden sret pointer slot first if needed.
+    let sret_fp_offset = match result_mode {
+        ReturnMode::Indirect => Some(alloc_slot(&mut cursor, 8, 8)),
+        _ => None,
+    };
+
+    // Reserve home slots for all parameters and local variables.
+    let mut locals = Vec::new();
+    let mut pi = 0;
+    while pi < params.len() {
+        let p = params[pi];
+        let a = if p.align < 8 && p.size <= 8 {
+            if p.align == 0 { 1 } else { p.align }
+        } else {
+            if p.align < 8 { 8 } else { p.align }
+        };
+        // Ensure at least 8 bytes for scalar homes if convenient? Natural size is fine; align to >= natural.
+        let slot_size = if p.size == 0 { 0 } else { p.size };
+        let fp_off = alloc_slot(&mut cursor, slot_size, a);
+        locals.push(LocalSlot {
+            ty: p.ty,
+            size: p.size,
+            align: p.align,
+            fp_offset: fp_off,
+        });
+        pi += 1;
+    }
+
+    let mut vit = func.variables.clone();
+    while let Some(ty) = vit.next() {
+        let cty = env
+            .resolve(ty)
+            .map_err(|_| String::from("error: unresolved local variable type"))?;
+        let lay = layout_of(types, cty)?;
+        let a = if lay.align() == 0 { 1 } else { lay.align() };
+        let slot_size = if lay.size() == 0 { 0 } else { lay.size() };
+        let fp_off = alloc_slot(&mut cursor, slot_size, a);
+        locals.push(LocalSlot {
+            ty: cty,
+            size: lay.size(),
+            align: lay.align(),
+            fp_offset: fp_off,
+        });
+    }
+
+    // Reserve dedicated frame slots for every WithStorage statement in pre-order.
+    let mut storage_slots = Vec::new();
+    scan_storage(func.body.clone(), env, types, &mut cursor, &mut storage_slots)?;
+
+    // Reserve a 16-byte aligned general scratch area for temporary operands/values (e.g., struct copies,
+    // 16-byte returns, or reading constant aggregates).
+    let scratch_fp_offset = alloc_slot(&mut cursor, 64, 16);
+
+    let frame_size = align_up(cursor, 16);
+
+    Ok(FuncAbi {
+        params,
+        result_ty,
+        result_size: ret_lay.size(),
+        result_align: ret_lay.align(),
+        result_mode,
+        locals,
+        storage_slots,
+        sret_fp_offset,
+        scratch_fp_offset,
+        frame_size,
+    })
+}
+
+/// Extract shape of a composite type (struct, enum, array, simd).
+pub fn shape_of<'a>(types: &'a Types<'_>, ty: Concrete) -> Result<&'a Shape, String> {
+    types
+        .try_shape(ty)
+        .ok_or_else(|| String::from("error: missing shape for composite MIR type"))
+}
+
+/// Compute element type of a concrete array or simd type.
+pub fn element_ty_of(types: &Types<'_>, ty: Concrete) -> Result<Concrete, String> {
+    match types.view(ty) {
+        View::Array(elem, _) | View::Simd(elem, _) => Ok(elem),
+        _ => Err(String::from("error: Element projection on non-array type")),
+    }
+}

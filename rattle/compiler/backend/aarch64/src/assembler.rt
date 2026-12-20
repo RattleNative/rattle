@@ -264,6 +264,54 @@ impl Assembler {
         });
     }
 
+    /// Emit `B` with an explicit `Branch26` relocation to a `__text` offset.
+    pub fn b_text_reloc(&mut self, text_offset: usize) {
+        let off = self.bytes.len();
+        self.emit(Inst::B { imm26: 0 });
+        self.relocs.push(Relocation {
+            offset: off,
+            kind: RelocKind::Branch26,
+            target: RelocTarget::Text { offset: text_offset },
+        });
+    }
+
+    /// Emit `ADRP rd, text+text_offset` + `ADD rd, rd, (text+text_offset)@PAGEOFF`.
+    /// Returns the index of the first relocation record (`AddPageOff` is at `idx + 1`).
+    pub fn load_text_addr(&mut self, rd: Reg, text_offset: usize) -> usize {
+        let idx = self.relocs.len();
+        let adrp_off = self.bytes.len();
+        self.emit(Inst::Adrp { rd, imm21: 0 });
+        self.relocs.push(Relocation {
+            offset: adrp_off,
+            kind: RelocKind::Adrp,
+            target: RelocTarget::Text { offset: text_offset },
+        });
+        let add_off = self.bytes.len();
+        self.emit(Inst::AddImm {
+            width: Width::W64,
+            rd,
+            rn: rd,
+            imm12: 0,
+            shift12: false,
+        });
+        self.relocs.push(Relocation {
+            offset: add_off,
+            kind: RelocKind::AddPageOff,
+            target: RelocTarget::Text { offset: text_offset },
+        });
+        idx
+    }
+
+    /// Current number of emitted relocation records.
+    pub fn reloc_count(&self) -> usize {
+        self.relocs.len()
+    }
+
+    /// Byte offset bound to `label`, if already bound.
+    pub fn label_offset(&self, label: Label) -> Option<usize> {
+        self.labels[label.id]
+    }
+
     /// Emit `RET` (returns via `LR`/`X30`).
     pub fn ret(&mut self) {
         self.emit(Inst::Ret { rn: LR });

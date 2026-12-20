@@ -1,0 +1,28 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+# Builds `antt_facade.dll` for native Windows x86-64 `rattle.exe`.
+# Stage beside `antt/` (or symlink/junction `antt`) and `facade/` (`compiler/antt-facade`)
+# plus `antt.shims` inside `src/`.
+
+[package]
+name = "antt-facade"
+edition = "2024"
+
+[lib]
+name = "antt_facade"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+antt-facade-inner = { path = "facade-crate" }
+
+[workspace]
+exclude = ["antt"]
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+# antt requires these two of any workspace that links it.
+overflow-checks = true
+package.antt-appendvec.debug-assertions = true

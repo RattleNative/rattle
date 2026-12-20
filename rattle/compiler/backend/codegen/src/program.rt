@@ -88,8 +88,22 @@ pub fn link_program(
 /// Links the crates' objects and the Windows runtime into a standalone PE32+ executable.
 #[never_panics]
 pub fn link_windows_program(
+    objects: Vec<Object>,
+    main_crate: &str,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    pool: &Pool,
+) -> Result<Rope, BuildError> {
+    link_windows_program_with_dll(objects, main_crate, None, limits, config, pool)
+}
+
+/// Links the crates' objects and the Windows runtime into a PE32+ executable, optionally
+/// importing `dll_symbols` from `dll_name` at IAT slots starting at `link::PE_DLL_FIRST_SLOT`.
+#[never_panics]
+pub fn link_windows_program_with_dll(
     mut objects: Vec<Object>,
     main_crate: &str,
+    dll: Option<(&str, &[String])>,
     limits: CompilationConfig,
     config: RuntimeConfig,
     pool: &Pool,
@@ -102,7 +116,7 @@ pub fn link_windows_program(
     objects.push(tables::object(limits));
     objects.push(byte_routines());
 
-    let linked = link::link_pe(&objects, pool);
+    let linked = link::link_pe_with_dll(&objects, dll, pool);
     let mut batches = Vec::new();
     for object in objects {
         batches.append(&mut object.into_batches());

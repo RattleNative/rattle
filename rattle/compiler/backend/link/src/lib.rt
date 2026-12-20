@@ -39,6 +39,7 @@ pub use locals::thread_locals;
 pub use object::Rope;
 use object::{Object, Runtime, Symbol};
 use parts::Parts;
+pub use pe::DLL_FIRST_SLOT as PE_DLL_FIRST_SLOT;
 use pool::Pool;
 pub use relink::{Patch, Relinker, Update, share, unshare};
 
@@ -119,17 +120,33 @@ fn write(objects: &[Object], layout: &Layout<'_>, pool: &Pool) -> Result<Rope, E
 /// Makes a standalone PE32+ executable for x86-64 Windows that starts at `Runtime::Start`.
 #[partial]
 pub fn link_pe(objects: &[Object], pool: &Pool) -> Result<Rope, Error> {
+    link_pe_with_dll(objects, None, pool)
+}
+
+/// Makes a standalone PE32+ executable for x86-64 Windows with an optional extra DLL whose
+/// imported symbols occupy IAT slots starting at [`PE_DLL_FIRST_SLOT`].
+#[partial]
+pub fn link_pe_with_dll(
+    objects: &[Object],
+    dll: Option<(&str, &[String])>,
+    pool: &Pool,
+) -> Result<Rope, Error> {
     let layout = Layout::new_in(objects, pool)?;
     if reach::is_small(&layout) {
-        return write_pe(objects, &layout, pool);
+        return write_pe(objects, &layout, dll, pool);
     }
 
     let larger = stubs::added(objects, pool);
-    write_pe(&larger, &Layout::new_in(&larger, pool)?, pool)
+    write_pe(&larger, &Layout::new_in(&larger, pool)?, dll, pool)
 }
 
 #[partial]
-fn write_pe(objects: &[Object], layout: &Layout<'_>, pool: &Pool) -> Result<Rope, Error> {
+fn write_pe(
+    objects: &[Object],
+    layout: &Layout<'_>,
+    dll: Option<(&str, &[String])>,
+    pool: &Pool,
+) -> Result<Rope, Error> {
     if !layout.defines(Symbol::Runtime(Runtime::Start)) {
         return Err(Error::NoStart);
     }
@@ -149,5 +166,5 @@ fn write_pe(objects: &[Object], layout: &Layout<'_>, pool: &Pool) -> Result<Rope
         contents::joined(variables),
     );
     let entry = layout.address(Symbol::Runtime(Runtime::Start));
-    Ok(pe::write(layout.sizes(), entry, body))
+    Ok(pe::write_with_dll(layout.sizes(), entry, body, dll))
 }

@@ -257,6 +257,19 @@ impl MachoBuilder {
         start
     }
 
+    /// Append initialized bytes to `__DATA,__data` and return their starting offset.
+    pub fn add_data(&mut self, bytes: &[u8], align: usize) -> usize {
+        let a = if align == 0 { 1 } else { align };
+        let start = align_up(self.data.len(), a);
+        pad_to(&mut self.data, start);
+        let mut i = 0;
+        while i < bytes.len() {
+            self.data.push(bytes[i]);
+            i += 1;
+        }
+        start
+    }
+
     /// Register an imported symbol name (e.g. `b"_write"`) from `/usr/lib/libSystem.B.dylib`
     /// and return its GOT index.
     pub fn add_import(&mut self, sym_name: &[u8]) -> usize {

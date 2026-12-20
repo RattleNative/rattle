@@ -249,6 +249,12 @@ pub fn encode_inst(inst: Inst) -> u32 {
                 | (rn.index() << 5)
                 | rd.index()
         }
+        Inst::Cset { width, rd, cond } => {
+            (width.sf() << 31)
+                | 0x1A9F_07E0
+                | (((cond.code() ^ 1) & 0xF) << 12)
+                | rd.index()
+        }
 
         Inst::Ubfm { width, rd, rn, immr, imms } => enc_bitfield(width, 2, rd, rn, immr, imms),
         Inst::Sbfm { width, rd, rn, immr, imms } => enc_bitfield(width, 0, rd, rn, immr, imms),

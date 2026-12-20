@@ -42,9 +42,14 @@ const IAT_MOVE_FILE_EX_A: i32 = 16;
 const IAT_DELETE_FILE_A: i32 = 17;
 const IAT_REMOVE_DIRECTORY_A: i32 = 18;
 const IAT_GET_COMMAND_LINE_A: i32 = 19;
-const IAT_WAIT_ON_ADDRESS: i32 = 24;
-const IAT_WAKE_BY_ADDRESS_ALL: i32 = 25;
-const IAT_WAKE_BY_ADDRESS_SINGLE: i32 = 26;
+const IAT_CREATE_DIRECTORY_A: i32 = 22;
+const IAT_FIND_FIRST_FILE_A: i32 = 23;
+const IAT_FIND_NEXT_FILE_A: i32 = 24;
+const IAT_FIND_CLOSE: i32 = 25;
+const IAT_SET_END_OF_FILE: i32 = 26;
+const IAT_WAIT_ON_ADDRESS: i32 = 28;
+const IAT_WAKE_BY_ADDRESS_ALL: i32 = 29;
+const IAT_WAKE_BY_ADDRESS_SINGLE: i32 = 30;
 
 const MEM_COMMIT_RESERVE: i32 = 0x3000;
 const MEM_RELEASE: i32 = 0x8000;
@@ -57,6 +62,15 @@ const STD_ERROR_HANDLE: i32 = -12;
 
 const FD_TABLE_SLOTS: i32 = 4096;
 const FD_TABLE_BYTES: u64 = 4096 * 8;
+const DIR_FIRST_FD: i32 = 3072;
+const DIR_COUNT: i32 = 64;
+const DIR_END_FD: i32 = 3136;
+const DIR_SLOT_SHIFT: u8 = 10;
+const DIR_TABLE_BYTES: u64 = 64 * 1024;
+const DIR_PATTERN_OFFSET: i32 = 24;
+const DIR_MAX_PATH_LEN: i32 = 510;
+const DIR_FIND_DATA_OFFSET: i32 = 544;
+const FIND_DATA_FILENAME_OFFSET: i32 = 44;
 
 const O_CREAT: i32 = 0x40;
 const O_EXCL: i32 = 0x80;
@@ -83,6 +97,7 @@ const MODE_FILE: i32 = 0x81A4;
 const ERROR_FILE_NOT_FOUND: i32 = 2;
 const ERROR_PATH_NOT_FOUND: i32 = 3;
 const ERROR_ACCESS_DENIED: i32 = 5;
+const ERROR_NO_MORE_FILES: i32 = 18;
 const ERROR_HANDLE_EOF: i32 = 38;
 const ERROR_FILE_EXISTS: i32 = 80;
 const ERROR_BROKEN_PIPE: i32 = 109;
@@ -107,6 +122,7 @@ const ERR_BADF: i32 = -9;
 const ERR_ACCES: i32 = -13;
 const ERR_EXIST: i32 = -17;
 const ERR_NOTDIR: i32 = -20;
+const ERR_INVAL: i32 = -22;
 const ERR_MFILE: i32 = -24;
 const ERR_NOSYS: i32 = -38;
 const ERR_NOTEMPTY: i32 = -39;
@@ -114,6 +130,7 @@ const ERR_NOTEMPTY: i32 = -39;
 const THREAD_ENTRY_NAME: &str = "__rattle_win_thread_entry";
 const INIT_ARGS_NAME: &str = "__rattle_win_init_args";
 const FD_TABLE_NAME: &str = "__rattle_win_fds";
+const DIR_TABLE_NAME: &str = "__rattle_win_dirs";
 
 fn thread_entry_symbol() -> Symbol {
     Symbol::Function(ItemId::root(THREAD_ENTRY_NAME))
@@ -125,6 +142,10 @@ fn init_args_symbol() -> Symbol {
 
 fn fd_table_symbol() -> Symbol {
     Symbol::Static(ItemId::root(FD_TABLE_NAME))
+}
+
+fn dir_table_symbol() -> Symbol {
+    Symbol::Static(ItemId::root(DIR_TABLE_NAME))
 }
 
 fn call_iat(asm: &mut Assembler, slot: i32) {
@@ -199,6 +220,10 @@ pub fn object(
         Definition::new(
             Declaration::new(fd_table_symbol(), Name::new(FD_TABLE_NAME), Vec::new()),
             Contents::Zeroed(FD_TABLE_BYTES, 8),
+        ),
+        Definition::new(
+            Declaration::new(dir_table_symbol(), Name::new(DIR_TABLE_NAME), Vec::new()),
+            Contents::Zeroed(DIR_TABLE_BYTES, 8),
         ),
         crate::settings(tables),
         inputs::bounds(),
@@ -573,6 +598,12 @@ fn system_call(name: &str) -> Code {
         sys_renameat2()
     } else if name == "unlinkat" {
         sys_unlinkat()
+    } else if name == "mkdirat" {
+        sys_mkdirat()
+    } else if name == "ftruncate" {
+        sys_ftruncate()
+    } else if name == "getdents64" {
+        sys_getdents64()
     } else if name == "exit_group" {
         sys_exit_group()
     } else if name == "clock_gettime" {
@@ -1103,6 +1134,27 @@ fn sys_openat() -> Code {
     asm.emit(Store(Width::Bits64, at(Rsp, 56), Rsi)); // path
     asm.emit(Store(Width::Bits64, at(Rsp, 64), Rdx)); // flags
 
+    // Directory opens (`O_DIRECTORY`) use our FindFirstFileA/FindNextFileA slot table.
+    let open_dir = asm.new_label();
+    let to_open_dir = open_dir.label();
+    let dir_is_dir = asm.new_label();
+    let to_dir_is_dir = dir_is_dir.label();
+    let dir_slot_taken = asm.new_label();
+    let to_dir_slot_taken = dir_slot_taken.label();
+    let dir_table_full = asm.new_label();
+    let to_dir_table_full = dir_table_full.label();
+    let dir_copy_done = asm.new_label();
+    let to_dir_copy_done = dir_copy_done.label();
+    let dir_path_too_long = asm.new_label();
+    let to_dir_path_too_long = dir_path_too_long.label();
+    let dir_append_star = asm.new_label();
+    let to_dir_append_star = dir_append_star.label();
+
+    asm.emit(Mov(R10, Reg(Rdx)));
+    asm.emit(Alu(And, R10, Imm(O_DIRECTORY)));
+    asm.emit(Alu(Cmp, R10, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_open_dir);
+
     // Map `flags & 3` to Win32 desired access.
     asm.emit(Mov(R10, Reg(Rdx)));
     asm.emit(Alu(And, R10, Imm(3)));
@@ -1185,7 +1237,7 @@ fn sys_openat() -> Code {
 
     asm.emit(Mov(Rcx, Imm(3)));
     let scan = asm.label_here();
-    asm.emit(Alu(Cmp, Rcx, Imm(FD_TABLE_SLOTS)));
+    asm.emit(Alu(Cmp, Rcx, Imm(DIR_FIRST_FD)));
     asm.jump(JumpIf(Condition::AboveOrEqual), to_table_full);
     asm.emit(Mov(R11, Reg(Rcx)));
     asm.emit(ShiftImm(ShiftOp::Shl, R11, 3));
@@ -1219,6 +1271,105 @@ fn sys_openat() -> Code {
     asm.emit(Alu(Add, Rsp, Imm(88)));
     asm.emit(Ret);
 
+    asm.bind(open_dir);
+    // Confirm target exists and is a directory via GetFileAttributesExA.
+    // Move path to rsp+72 so rsp+32..68 can hold WIN32_FILE_ATTRIBUTE_DATA (36 bytes).
+    asm.emit(Mov(R10, Mem(at(Rsp, 56))));
+    asm.emit(Store(Width::Bits64, at(Rsp, 72), R10));
+    asm.emit(Mov(Rcx, Reg(R10))); // lpFileName
+    asm.emit(Mov(Rdx, Imm(0))); // GetFileExInfoStandard
+    asm.emit(Lea(R8, at(Rsp, 32)));
+    call_iat(&mut asm, IAT_GET_FILE_ATTRIBUTES_EX_A);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_open_err);
+
+    asm.emit(Load(Rax, Width::Bits32, at(Rsp, 32)));
+    asm.emit(Alu(And, Rax, Imm(FILE_ATTRIBUTE_DIRECTORY)));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_dir_is_dir);
+    asm.emit(Mov(Rax, Imm(ERR_NOTDIR)));
+    asm.emit(Alu(Add, Rsp, Imm(88)));
+    asm.emit(Ret);
+
+    asm.bind(dir_is_dir);
+    emit_lock_fds(&mut asm);
+    asm.refer(LoadAddress(R8), dir_table_symbol());
+    asm.emit(Mov(Rcx, Imm(0)));
+    let dir_scan = asm.label_here();
+    asm.emit(Alu(Cmp, Rcx, Imm(DIR_COUNT)));
+    asm.jump(JumpIf(Condition::AboveOrEqual), to_dir_table_full);
+    asm.emit(Mov(R11, Reg(Rcx)));
+    asm.emit(ShiftImm(ShiftOp::Shl, R11, DIR_SLOT_SHIFT));
+    asm.emit(Alu(Add, R11, Reg(R8)));
+    asm.emit(Mov(Rax, Mem(at(R11, 0))));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_dir_slot_taken);
+
+    // Initialize slot: state = 1, handle = 0, next_off = 1.
+    asm.emit(Mov(R9, Imm(1)));
+    asm.emit(Store(Width::Bits64, at(R11, 0), R9));
+    asm.emit(Store(Width::Bits64, at(R11, 16), R9));
+    asm.emit(Mov(R9, Imm(0)));
+    asm.emit(Store(Width::Bits64, at(R11, 8), R9));
+
+    // Copy NUL-terminated path into slot+DIR_PATTERN_OFFSET and append `\*` (or `*`).
+    asm.emit(Mov(Rdx, Mem(at(Rsp, 72)))); // src
+    asm.emit(Lea(R8, at(R11, DIR_PATTERN_OFFSET))); // dst
+    asm.emit(Mov(R9, Imm(0))); // len
+    asm.emit(Mov(R10, Imm(0))); // last byte
+    let dir_copy = asm.label_here();
+    asm.emit(Load(Rax, Width::Bits8, at(Rdx, 0)));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_dir_copy_done);
+    asm.emit(Alu(Cmp, R9, Imm(DIR_MAX_PATH_LEN)));
+    asm.jump(JumpIf(Condition::AboveOrEqual), to_dir_path_too_long);
+    asm.emit(Store(Width::Bits8, at(R8, 0), Rax));
+    asm.emit(Mov(R10, Reg(Rax)));
+    asm.emit(Alu(Add, Rdx, Imm(1)));
+    asm.emit(Alu(Add, R8, Imm(1)));
+    asm.emit(Alu(Add, R9, Imm(1)));
+    asm.jump(Jump, dir_copy);
+
+    asm.bind(dir_copy_done);
+    // Append `\` if path doesn't end with `\` or `/`.
+    asm.emit(Alu(Cmp, R10, Imm(0x5C))); // '\\'
+    asm.jump(JumpIf(Condition::Equal), to_dir_append_star);
+    asm.emit(Alu(Cmp, R10, Imm(0x2F))); // '/'
+    asm.jump(JumpIf(Condition::Equal), to_dir_append_star);
+    asm.emit(Mov(Rax, Imm(0x5C)));
+    asm.emit(Store(Width::Bits8, at(R8, 0), Rax));
+    asm.emit(Alu(Add, R8, Imm(1)));
+
+    asm.bind(dir_append_star);
+    asm.emit(Mov(Rax, Imm(0x2A))); // '*'
+    asm.emit(Store(Width::Bits8, at(R8, 0), Rax));
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Store(Width::Bits8, at(R8, 1), Rax));
+
+    asm.emit(Alu(Add, Rcx, Imm(DIR_FIRST_FD)));
+    emit_unlock_fds(&mut asm);
+    asm.emit(Mov(Rax, Reg(Rcx)));
+    asm.emit(Alu(Add, Rsp, Imm(88)));
+    asm.emit(Ret);
+
+    asm.bind(dir_path_too_long);
+    asm.emit(Mov(R9, Imm(0)));
+    asm.emit(Store(Width::Bits64, at(R11, 0), R9));
+    emit_unlock_fds(&mut asm);
+    asm.emit(Mov(Rax, Imm(ERR_IO)));
+    asm.emit(Alu(Add, Rsp, Imm(88)));
+    asm.emit(Ret);
+
+    asm.bind(dir_slot_taken);
+    asm.emit(Alu(Add, Rcx, Imm(1)));
+    asm.jump(Jump, dir_scan);
+
+    asm.bind(dir_table_full);
+    emit_unlock_fds(&mut asm);
+    asm.emit(Mov(Rax, Imm(ERR_MFILE)));
+    asm.emit(Alu(Add, Rsp, Imm(88)));
+    asm.emit(Ret);
+
     asm.finish_short()
 }
 
@@ -1231,12 +1382,21 @@ fn sys_close() -> Code {
     let to_bad_fd_locked = bad_fd_locked.label();
     let close_err = asm.new_label();
     let to_close_err = close_err.label();
+    let close_dir = asm.new_label();
+    let to_close_dir = close_dir.label();
+    let close_dir_done = asm.new_label();
+    let to_close_dir_done = close_dir_done.label();
 
     asm.emit(Alu(Sub, Rsp, Imm(56)));
     asm.emit(ZeroExtend(Rdi, Width::Bits32));
+    asm.emit(Alu(Cmp, Rdi, Imm(DIR_FIRST_FD)));
+    asm.jump(JumpIf(Condition::Below), to_close_dir_done);
+    asm.emit(Alu(Cmp, Rdi, Imm(DIR_END_FD)));
+    asm.jump(JumpIf(Condition::Below), to_close_dir);
+    asm.bind(close_dir_done);
     asm.emit(Alu(Cmp, Rdi, Imm(3)));
     asm.jump(JumpIf(Condition::Below), to_bad_fd);
-    asm.emit(Alu(Cmp, Rdi, Imm(FD_TABLE_SLOTS)));
+    asm.emit(Alu(Cmp, Rdi, Imm(DIR_FIRST_FD)));
     asm.jump(JumpIf(Condition::AboveOrEqual), to_bad_fd);
 
     emit_lock_fds(&mut asm); // r10 = &__rattle_win_fds
@@ -1271,6 +1431,37 @@ fn sys_close() -> Code {
 
     asm.bind(close_err);
     emit_win_err_to_errno(&mut asm);
+    asm.emit(Alu(Add, Rsp, Imm(56)));
+    asm.emit(Ret);
+
+    asm.bind(close_dir);
+    let close_dir_ret = asm.new_label();
+    let to_close_dir_ret = close_dir_ret.label();
+    emit_lock_fds(&mut asm);
+    asm.refer(LoadAddress(R10), dir_table_symbol());
+    asm.emit(Mov(R11, Reg(Rdi)));
+    asm.emit(Alu(Sub, R11, Imm(DIR_FIRST_FD)));
+    asm.emit(ShiftImm(ShiftOp::Shl, R11, DIR_SLOT_SHIFT));
+    asm.emit(Alu(Add, R11, Reg(R10)));
+    asm.emit(Mov(Rax, Mem(at(R11, 0))));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_bad_fd_locked);
+    asm.emit(Mov(Rax, Mem(at(R11, 8))));
+    asm.emit(Store(Width::Bits64, at(Rsp, 40), Rax));
+    asm.emit(Mov(R9, Imm(0)));
+    asm.emit(Store(Width::Bits64, at(R11, 0), R9));
+    asm.emit(Store(Width::Bits64, at(R11, 8), R9));
+    emit_unlock_fds(&mut asm);
+
+    asm.emit(Mov(Rcx, Mem(at(Rsp, 40))));
+    asm.emit(Alu(Cmp, Rcx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_close_dir_ret);
+    asm.emit(Alu(Cmp, Rcx, Imm(-1)));
+    asm.jump(JumpIf(Condition::Equal), to_close_dir_ret);
+    call_iat(&mut asm, IAT_FIND_CLOSE);
+
+    asm.bind(close_dir_ret);
+    asm.emit(Mov(Rax, Imm(0)));
     asm.emit(Alu(Add, Rsp, Imm(56)));
     asm.emit(Ret);
 
@@ -1625,6 +1816,299 @@ fn sys_unlinkat() -> Code {
     asm.bind(io_err);
     emit_win_err_to_errno(&mut asm);
     asm.emit(Alu(Add, Rsp, Imm(40)));
+    asm.emit(Ret);
+
+    asm.finish_short()
+}
+
+/// `mkdirat(dirfd: i32, path: *const u8, mode: u32) -> isize` (`rdi, rsi, rdx`).
+fn sys_mkdirat() -> Code {
+    let mut asm = Assembler::new();
+    let io_err = asm.new_label();
+    let to_io_err = io_err.label();
+
+    asm.emit(Alu(Sub, Rsp, Imm(40)));
+    asm.emit(Mov(Rcx, Reg(Rsi))); // lpPathName
+    asm.emit(Mov(Rdx, Imm(0))); // lpSecurityAttributes = NULL
+    call_iat(&mut asm, IAT_CREATE_DIRECTORY_A);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_io_err);
+
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Alu(Add, Rsp, Imm(40)));
+    asm.emit(Ret);
+
+    asm.bind(io_err);
+    emit_win_err_to_errno(&mut asm);
+    asm.emit(Alu(Add, Rsp, Imm(40)));
+    asm.emit(Ret);
+
+    asm.finish_short()
+}
+
+/// `ftruncate(fd: u32, size: u64) -> isize` (`rdi, rsi`).
+fn sys_ftruncate() -> Code {
+    let mut asm = Assembler::new();
+    let bad_fd = asm.new_label();
+    let to_bad_fd = bad_fd.label();
+    let io_err = asm.new_label();
+    let to_io_err = io_err.label();
+
+    asm.emit(Alu(Sub, Rsp, Imm(72)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 48), Rsi));
+
+    emit_resolve_fd(&mut asm, to_bad_fd);
+    asm.emit(Store(Width::Bits64, at(Rsp, 56), Rax)); // save HANDLE
+
+    asm.emit(Mov(Rcx, Reg(Rax)));
+    asm.emit(Mov(Rdx, Mem(at(Rsp, 48)))); // liDistanceToMove = size
+    asm.emit(Mov(R8, Imm(0))); // lpNewFilePointer = NULL
+    asm.emit(Mov(R9, Imm(0))); // FILE_BEGIN
+    call_iat(&mut asm, IAT_SET_FILE_POINTER_EX);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_io_err);
+
+    asm.emit(Mov(Rcx, Mem(at(Rsp, 56))));
+    call_iat(&mut asm, IAT_SET_END_OF_FILE);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_io_err);
+
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Alu(Add, Rsp, Imm(72)));
+    asm.emit(Ret);
+
+    asm.bind(bad_fd);
+    asm.emit(Mov(Rax, Imm(ERR_BADF)));
+    asm.emit(Alu(Add, Rsp, Imm(72)));
+    asm.emit(Ret);
+
+    asm.bind(io_err);
+    emit_win_err_to_errno(&mut asm);
+    asm.emit(Alu(Add, Rsp, Imm(72)));
+    asm.emit(Ret);
+
+    asm.finish_short()
+}
+
+/// `getdents64(fd: u32, buf: *mut u8, size: u32) -> isize` (`rdi, rsi, rdx`).
+fn sys_getdents64() -> Code {
+    let mut asm = Assembler::new();
+    let bad_fd = asm.new_label();
+    let to_bad_fd = bad_fd.label();
+    let do_first = asm.new_label();
+    let to_do_first = do_first.label();
+    let do_next = asm.new_label();
+    let to_do_next = do_next.label();
+    let emit_entry = asm.new_label();
+    let to_emit_entry = emit_entry.label();
+    let first_failed = asm.new_label();
+    let to_first_failed = first_failed.label();
+    let eof = asm.new_label();
+    let to_eof = eof.label();
+    let name_len_done = asm.new_label();
+    let to_name_len_done = name_len_done.label();
+    let no_room = asm.new_label();
+    let to_no_room = no_room.label();
+    let zero_done = asm.new_label();
+    let to_zero_done = zero_done.label();
+    let copy_done = asm.new_label();
+    let to_copy_done = copy_done.label();
+    let done = asm.new_label();
+    let to_done = done.label();
+
+    // Frame size 72 keeps rsp 16-byte aligned.
+    asm.emit(Alu(Sub, Rsp, Imm(72)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 32), Rbx));
+    asm.emit(Store(Width::Bits64, at(Rsp, 40), R12));
+    asm.emit(Store(Width::Bits64, at(Rsp, 48), R13));
+    asm.emit(Store(Width::Bits64, at(Rsp, 56), R14));
+
+    asm.emit(ZeroExtend(Rdi, Width::Bits32));
+    asm.emit(ZeroExtend(Rdx, Width::Bits32));
+    asm.emit(Alu(Cmp, Rdi, Imm(DIR_FIRST_FD)));
+    asm.jump(JumpIf(Condition::Below), to_bad_fd);
+    asm.emit(Alu(Cmp, Rdi, Imm(DIR_END_FD)));
+    asm.jump(JumpIf(Condition::AboveOrEqual), to_bad_fd);
+
+    asm.refer(LoadAddress(Rbx), dir_table_symbol());
+    asm.emit(Mov(Rax, Reg(Rdi)));
+    asm.emit(Alu(Sub, Rax, Imm(DIR_FIRST_FD)));
+    asm.emit(ShiftImm(ShiftOp::Shl, Rax, DIR_SLOT_SHIFT));
+    asm.emit(Alu(Add, Rbx, Reg(Rax))); // rbx = slot ptr
+    asm.emit(Mov(Rax, Mem(at(Rbx, 0))));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_bad_fd);
+
+    asm.emit(Mov(R12, Reg(Rsi))); // buf
+    asm.emit(Mov(R13, Reg(Rdx))); // size
+    asm.emit(Mov(R14, Imm(0))); // written
+
+    let loop_top = asm.label_here();
+    asm.emit(Mov(Rax, Mem(at(Rbx, 0))));
+    asm.emit(Alu(Cmp, Rax, Imm(4)));
+    asm.jump(JumpIf(Condition::Equal), to_done);
+    asm.emit(Alu(Cmp, Rax, Imm(1)));
+    asm.jump(JumpIf(Condition::Equal), to_do_first);
+    asm.emit(Alu(Cmp, Rax, Imm(3)));
+    asm.jump(JumpIf(Condition::Equal), to_do_next);
+    asm.jump(Jump, to_emit_entry); // state == 2
+
+    asm.bind(do_first);
+    asm.emit(Lea(Rcx, at(Rbx, DIR_PATTERN_OFFSET)));
+    asm.emit(Lea(Rdx, at(Rbx, DIR_FIND_DATA_OFFSET)));
+    call_iat(&mut asm, IAT_FIND_FIRST_FILE_A);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_first_failed);
+    asm.emit(Alu(Cmp, Rax, Imm(-1)));
+    asm.jump(JumpIf(Condition::Equal), to_first_failed);
+    asm.emit(Store(Width::Bits64, at(Rbx, 8), Rax));
+    asm.emit(Mov(R9, Imm(2)));
+    asm.emit(Store(Width::Bits64, at(Rbx, 0), R9));
+    asm.jump(Jump, to_emit_entry);
+
+    asm.bind(first_failed);
+    asm.emit(Mov(R9, Imm(4)));
+    asm.emit(Store(Width::Bits64, at(Rbx, 0), R9));
+    call_iat(&mut asm, IAT_GET_LAST_ERROR);
+    asm.emit(ZeroExtend(Rax, Width::Bits32));
+    asm.emit(Alu(Cmp, Rax, Imm(ERROR_FILE_NOT_FOUND)));
+    asm.jump(JumpIf(Condition::Equal), to_eof);
+    asm.emit(Alu(Cmp, Rax, Imm(ERROR_PATH_NOT_FOUND)));
+    asm.jump(JumpIf(Condition::Equal), to_eof);
+    asm.emit(Alu(Cmp, Rax, Imm(ERROR_NO_MORE_FILES)));
+    asm.jump(JumpIf(Condition::Equal), to_eof);
+    asm.emit(Alu(Cmp, R14, Imm(0)));
+    asm.jump(JumpIf(Condition::Above), to_done);
+    emit_map_win_err(&mut asm);
+    asm.emit(Mov(Rbx, Mem(at(Rsp, 32))));
+    asm.emit(Mov(R12, Mem(at(Rsp, 40))));
+    asm.emit(Mov(R13, Mem(at(Rsp, 48))));
+    asm.emit(Mov(R14, Mem(at(Rsp, 56))));
+    asm.emit(Alu(Add, Rsp, Imm(72)));
+    asm.emit(Ret);
+
+    asm.bind(do_next);
+    asm.emit(Mov(Rcx, Mem(at(Rbx, 8))));
+    asm.emit(Lea(Rdx, at(Rbx, DIR_FIND_DATA_OFFSET)));
+    call_iat(&mut asm, IAT_FIND_NEXT_FILE_A);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_emit_entry);
+    asm.emit(Mov(R9, Imm(4)));
+    asm.emit(Store(Width::Bits64, at(Rbx, 0), R9));
+
+    asm.bind(eof);
+    asm.jump(Jump, to_done);
+
+    asm.bind(emit_entry);
+    asm.emit(Mov(R9, Imm(2)));
+    asm.emit(Store(Width::Bits64, at(Rbx, 0), R9));
+
+    // Measure cFileName length at slot + DIR_FIND_DATA_OFFSET + FIND_DATA_FILENAME_OFFSET.
+    asm.emit(Lea(Rsi, at(Rbx, DIR_FIND_DATA_OFFSET + FIND_DATA_FILENAME_OFFSET)));
+    asm.emit(Mov(Rcx, Imm(0)));
+    let len_loop = asm.label_here();
+    asm.emit(Alu(Cmp, Rcx, Imm(259)));
+    asm.jump(JumpIf(Condition::AboveOrEqual), to_name_len_done);
+    asm.emit(Load(Rax, Width::Bits8, at(Rsi, 0)));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_name_len_done);
+    asm.emit(Alu(Add, Rsi, Imm(1)));
+    asm.emit(Alu(Add, Rcx, Imm(1)));
+    asm.jump(Jump, len_loop);
+
+    asm.bind(name_len_done);
+    // reclen = (19 + name_len + 1 + 7) & !7 = (name_len + 27) & !7
+    asm.emit(Mov(R8, Reg(Rcx)));
+    asm.emit(Alu(Add, R8, Imm(27)));
+    asm.emit(Alu(And, R8, Imm(-8)));
+
+    // Check written + reclen <= buf_size.
+    asm.emit(Mov(Rax, Reg(R14)));
+    asm.emit(Alu(Add, Rax, Reg(R8)));
+    asm.emit(Alu(Cmp, Rax, Reg(R13)));
+    asm.jump(JumpIf(Condition::Above), to_no_room);
+
+    // Zero [dst .. dst + reclen) in 8-byte chunks.
+    asm.emit(Mov(Rdi, Reg(R12)));
+    asm.emit(Alu(Add, Rdi, Reg(R14))); // dst
+    asm.emit(Mov(R9, Reg(Rdi))); // zero cursor
+    asm.emit(Mov(R10, Reg(R8))); // remaining
+    asm.emit(Mov(R11, Imm(0)));
+    let zero_loop = asm.label_here();
+    asm.emit(Alu(Cmp, R10, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_zero_done);
+    asm.emit(Store(Width::Bits64, at(R9, 0), R11));
+    asm.emit(Alu(Add, R9, Imm(8)));
+    asm.emit(Alu(Sub, R10, Imm(8)));
+    asm.jump(Jump, zero_loop);
+
+    asm.bind(zero_done);
+    // d_ino = 1
+    asm.emit(Mov(R9, Imm(1)));
+    asm.emit(Store(Width::Bits64, at(Rdi, 0), R9));
+    // d_off = slot.next_off; slot.next_off += 1
+    asm.emit(Mov(R9, Mem(at(Rbx, 16))));
+    asm.emit(Store(Width::Bits64, at(Rdi, 8), R9));
+    asm.emit(Alu(Add, R9, Imm(1)));
+    asm.emit(Store(Width::Bits64, at(Rbx, 16), R9));
+    // d_reclen = reclen
+    asm.emit(Store(Width::Bits16, at(Rdi, 16), R8));
+    // d_type = 4 (DT_DIR) if FILE_ATTRIBUTE_DIRECTORY else 8 (DT_REG)
+    asm.emit(Load(Rax, Width::Bits32, at(Rbx, DIR_FIND_DATA_OFFSET)));
+    asm.emit(Alu(And, Rax, Imm(FILE_ATTRIBUTE_DIRECTORY)));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.emit(Mov(R9, Imm(8)));
+    asm.emit(Mov(R10, Imm(4)));
+    asm.emit(Cmov(Condition::NotEqual, R9, R10));
+    asm.emit(Store(Width::Bits8, at(Rdi, 18), R9));
+
+    // Copy `name_len` bytes of cFileName to [dst + 19].
+    asm.emit(Lea(Rsi, at(Rbx, DIR_FIND_DATA_OFFSET + FIND_DATA_FILENAME_OFFSET)));
+    asm.emit(Lea(R9, at(Rdi, 19)));
+    asm.emit(Mov(R10, Reg(Rcx)));
+    let copy_loop = asm.label_here();
+    asm.emit(Alu(Cmp, R10, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_copy_done);
+    asm.emit(Load(Rax, Width::Bits8, at(Rsi, 0)));
+    asm.emit(Store(Width::Bits8, at(R9, 0), Rax));
+    asm.emit(Alu(Add, Rsi, Imm(1)));
+    asm.emit(Alu(Add, R9, Imm(1)));
+    asm.emit(Alu(Sub, R10, Imm(1)));
+    asm.jump(Jump, copy_loop);
+
+    asm.bind(copy_done);
+    asm.emit(Alu(Add, R14, Reg(R8)));
+    asm.emit(Mov(R9, Imm(3)));
+    asm.emit(Store(Width::Bits64, at(Rbx, 0), R9));
+    asm.jump(Jump, loop_top);
+
+    asm.bind(no_room);
+    asm.emit(Alu(Cmp, R14, Imm(0)));
+    asm.jump(JumpIf(Condition::Above), to_done);
+    asm.emit(Mov(Rax, Imm(ERR_INVAL)));
+    asm.emit(Mov(Rbx, Mem(at(Rsp, 32))));
+    asm.emit(Mov(R12, Mem(at(Rsp, 40))));
+    asm.emit(Mov(R13, Mem(at(Rsp, 48))));
+    asm.emit(Mov(R14, Mem(at(Rsp, 56))));
+    asm.emit(Alu(Add, Rsp, Imm(72)));
+    asm.emit(Ret);
+
+    asm.bind(done);
+    asm.emit(Mov(Rax, Reg(R14)));
+    asm.emit(Mov(Rbx, Mem(at(Rsp, 32))));
+    asm.emit(Mov(R12, Mem(at(Rsp, 40))));
+    asm.emit(Mov(R13, Mem(at(Rsp, 48))));
+    asm.emit(Mov(R14, Mem(at(Rsp, 56))));
+    asm.emit(Alu(Add, Rsp, Imm(72)));
+    asm.emit(Ret);
+
+    asm.bind(bad_fd);
+    asm.emit(Mov(Rax, Imm(ERR_BADF)));
+    asm.emit(Mov(Rbx, Mem(at(Rsp, 32))));
+    asm.emit(Mov(R12, Mem(at(Rsp, 40))));
+    asm.emit(Mov(R13, Mem(at(Rsp, 48))));
+    asm.emit(Mov(R14, Mem(at(Rsp, 56))));
+    asm.emit(Alu(Add, Rsp, Imm(72)));
     asm.emit(Ret);
 
     asm.finish_short()

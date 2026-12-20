@@ -1,0 +1,93 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure-native MIR -> AArch64 baseline compiler (`rattle-arm64`) producing
+//! self-signed Apple Silicon ARM64 Mach-O executables without LLVM, external
+//! assemblers/linkers, or `codesign`.
+
+#![targets("x86_64-linux")]
+
+pub mod abi;
+pub mod lower;
+pub mod runtime;
+
+use base::ItemId;
+use codegen::Unit;
+use file_header::Header;
+use limits::CompilationConfig;
+use mir_library::Foreign;
+use std::fs;
+
+/// Decode a single `.mir` file written by `rattle mir` (`Kind::Mir`).
+#[unconfined]
+pub fn read_mir_file(path: &str) -> Result<(CompilationConfig, Unit), String> {
+    let bytes = fs::read(path).map_err(|_| format!("error: failed to read `{path}`"))?;
+    decode_mir_bytes(path, &bytes)
+}
+
+/// Decode raw `.mir` file bytes (`Header` + versions + `CompilationConfig` + `(Unit, Foreign)`).
+pub fn decode_mir_bytes(path: &str, bytes: &[u8]) -> Result<(CompilationConfig, Unit), String> {
+    let Some((header, rest)) = Header::split(bytes) else {
+        return Err(format!("error: `{path}` is not a valid rattle MIR file (bad header)"));
+    };
+    if header.kind != b"mir" {
+        return Err(format!("error: `{path}` is not a `mir` file"));
+    }
+    let Some((_versions, rest)) = file_header::split_versions(rest) else {
+        return Err(format!("error: `{path}` has invalid version header"));
+    };
+    let Some((limits, rest)) = codegen::split_limits(rest) else {
+        return Err(format!("error: `{path}` has invalid limits header"));
+    };
+    let (unit, _foreign): (Unit, Foreign) = encoding::from_bytes(rest)
+        .map_err(|_| format!("error: failed to decode MIR unit from `{path}`"))?;
+    Ok((limits, unit))
+}
+
+/// Read one or more `.mir` files, compile `main_crate::main` and all reachable
+/// functions/statics to AArch64 machine code, and write a self-signed ARM64 Mach-O binary.
+#[unconfined]
+pub fn compile_mir_files(
+    input_paths: &[String],
+    output_path: &str,
+    main_crate: &str,
+) -> Result<(), String> {
+    if input_paths.is_empty() {
+        return Err(String::from("error: no input .mir files specified"));
+    }
+
+    let mut units = Vec::new();
+    let mut limits = CompilationConfig::default();
+    let mut i = 0;
+    while i < input_paths.len() {
+        let (file_limits, unit) = read_mir_file(&input_paths[i])?;
+        if i == 0 {
+            limits = file_limits;
+        }
+        units.push(unit);
+        i += 1;
+    }
+
+    let main_id = ItemId::root(main_crate).child("main");
+    let ident = output_ident(output_path);
+    let macho_bytes = lower::compile_units(&units, limits, main_id, ident.as_bytes())?;
+    fs::write(output_path, macho_bytes)
+        .map_err(|_| format!("error: failed to write output `{output_path}`"))?;
+    Ok(())
+}
+
+fn output_ident(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            start = i + 1;
+        }
+        i += 1;
+    }
+    match std::str::from_utf8(&bytes[start..]) {
+        Ok(s) if !s.is_empty() => String::from(s),
+        _ => String::from("rattle-arm64-out"),
+    }
+}

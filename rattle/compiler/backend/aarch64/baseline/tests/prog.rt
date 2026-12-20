@@ -1,0 +1,180 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! End-to-end test program for the pure-native `rattle-arm64` baseline compiler.
+
+#![targets("x86_64-linux")]
+
+use std::io;
+
+#[derive(Clone, Copy)]
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+impl Point {
+    fn new(x: i64, y: i64) -> Point {
+        Point { x, y }
+    }
+
+    fn manhattan(self) -> i64 {
+        let ax = if self.x < 0 { -self.x } else { self.x };
+        let ay = if self.y < 0 { -self.y } else { self.y };
+        ax + ay
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Expr {
+    Lit(i64),
+    Neg(i64),
+    Add(i64, i64),
+    Mul(i64, i64),
+}
+
+fn eval(e: Expr) -> i64 {
+    match e {
+        Expr::Lit(v) => v,
+        Expr::Neg(v) => -v,
+        Expr::Add(a, b) => a + b,
+        Expr::Mul(a, b) => a * b,
+    }
+}
+
+fn fib(n: u64) -> u64 {
+    if n <= 1 {
+        n
+    } else {
+        fib(n - 1) + fib(n - 2)
+    }
+}
+
+fn fact(n: u64) -> u64 {
+    if n <= 1 {
+        1
+    } else {
+        n * fact(n - 1)
+    }
+}
+
+fn sum_filtered(arr: &[u64; 8]) -> u64 {
+    let mut i: usize = 0;
+    let mut sum: u64 = 0;
+    while i < 8 {
+        let v = arr[i];
+        i += 1;
+        if v > 100 {
+            break;
+        }
+        if v % 2 == 0 {
+            continue;
+        }
+        sum += v;
+    }
+    sum
+}
+
+fn write_bytes(bytes: &[u8]) {
+    let _ = io::write(1, bytes);
+}
+
+fn push_byte(buf: &mut [u8; 128], len: &mut usize, b: u8) {
+    buf[*len] = b;
+    *len += 1;
+}
+
+fn push_str(buf: &mut [u8; 128], len: &mut usize, s: &[u8]) {
+    let mut i: usize = 0;
+    while i < s.len() {
+        push_byte(buf, len, s[i]);
+        i += 1;
+    }
+}
+
+fn push_u64(buf: &mut [u8; 128], len: &mut usize, mut n: u64) {
+    let mut tmp: [u8; 20] = [0; 20];
+    let mut count: usize = 0;
+    if n == 0 {
+        push_byte(buf, len, b'0');
+        return;
+    }
+    loop {
+        if n == 0 {
+            break;
+        }
+        let d = (n % 10) as u8;
+        tmp[count] = b'0' + d;
+        count += 1;
+        n = n / 10;
+    }
+    while count > 0 {
+        count -= 1;
+        push_byte(buf, len, tmp[count]);
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut status: u8 = 0;
+
+    // 1. Recursive functions
+    let f10 = fib(10);
+    let fac6 = fact(6);
+    if f10 != 55 {
+        status |= 1;
+    }
+    if fac6 != 720 {
+        status |= 2;
+    }
+
+    // 2. Struct construction & field access
+    let p = Point::new(-13, 29);
+    let man = p.manhattan();
+    if man != 42 || p.x != -13 || p.y != 29 {
+        status |= 4;
+    }
+
+    // 3. Enum with payloads & match (Switch)
+    let e0 = eval(Expr::Lit(17));
+    let e1 = eval(Expr::Neg(9));
+    let e2 = eval(Expr::Add(19, 23));
+    let e3 = eval(Expr::Mul(6, 7));
+    if e0 != 17 || e1 != -9 || e2 != 42 || e3 != 42 {
+        status |= 8;
+    }
+
+    // 4. Array indexing, loop, while, continue, break, pointer load/store
+    let mut arr: [u64; 8] = [1, 2, 3, 4, 5, 6, 150, 7];
+    // Odd elements before >100: 1 + 3 + 5 = 9
+    let s = sum_filtered(&arr);
+    if s != 9 {
+        status |= 16;
+    }
+    // Mutate via index and raw pointer store/load
+    arr[2] = 11;
+    unsafe {
+        let ptr: *mut u64 = &mut arr[2];
+        *ptr = *ptr + 100;
+    }
+    if arr[2] != 111 {
+        status |= 32;
+    }
+
+    // 5. Format computed results into stack buffer and print via sys_write
+    let mut out: [u8; 128] = [0; 128];
+    let mut n: usize = 0;
+    push_str(&mut out, &mut n, b"fib(10)=");
+    push_u64(&mut out, &mut n, f10);
+    push_str(&mut out, &mut n, b"\nfact(6)=");
+    push_u64(&mut out, &mut n, fac6);
+    push_str(&mut out, &mut n, b"\nstruct/enum/loop/array: ");
+    if status == 0 {
+        push_str(&mut out, &mut n, b"ok\n");
+    } else {
+        push_str(&mut out, &mut n, b"FAIL\n");
+    }
+    write_bytes(&out[..n]);
+
+    status
+}

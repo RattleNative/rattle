@@ -14,6 +14,7 @@ mod classes;
 mod code;
 mod plan;
 mod pointers;
+mod windows;
 
 use base::{ItemId, Name};
 pub use code::{RED_ZONE_BYTES, bound_floats};
@@ -23,7 +24,7 @@ use limits::CompilationConfig;
 use mir::PackedDeclaration;
 use object::{Contents, Declaration, Definition, Object, Symbol, foreign_id};
 use plan::Plan;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// This function's values take more than `MAX_TYPE_BYTES` together, or C can't pass one.
 #[derive(Debug, Drop)]
@@ -102,6 +103,73 @@ pub fn add(objects: Vec<Object>, limits: CompilationConfig) -> Result<Vec<Object
     imports.append(&mut declare_functions(&objects, &all));
     linked.push(Object::new(adapters, imports));
     Ok(linked)
+}
+
+/// Adds an object of Win64 x64 ABI adapters calling IAT slots starting at `first_dll_slot`,
+/// returning the redirected objects and the deduplicated DLL symbol list in IAT slot order.
+#[partial]
+pub fn add_windows(
+    objects: Vec<Object>,
+    limits: CompilationConfig,
+    first_dll_slot: usize,
+) -> Result<(Vec<Object>, Vec<String>), Error> {
+    let (all, items) = (crossings(&objects), declared_items(&objects, limits));
+    let mut types = Types::new(&items);
+
+    let mut adapters = Vec::new();
+    let mut slot_by_name: HashMap<String, usize> = HashMap::new();
+    let mut shim_ids: HashSet<ItemId> = HashSet::new();
+    let mut dll_symbols = Vec::new();
+
+    for crossing in &all {
+        if let Some(name) = imported_name(crossing) {
+            let key = String::from(name.as_str());
+            let slot = match slot_by_name.get(&key) {
+                Some(&existing) => existing,
+                None => {
+                    let assigned = first_dll_slot + dll_symbols.len();
+                    slot_by_name.insert(key.clone(), assigned);
+                    shim_ids.insert(foreign_id(key.as_str()));
+                    dll_symbols.push(key);
+                    assigned
+                }
+            };
+            adapters.push(define_windows(&mut types, crossing, slot)?);
+        }
+    }
+
+    let mut shared = Vec::new();
+    for definition in &adapters {
+        shared.push(definition.declaration().clone());
+    }
+    let mut linked = Vec::new();
+    for object in pointers::redirect(&objects, &all, &shared) {
+        let mut imports = Vec::new();
+        for import in object.imports() {
+            let is_shim = matches!(import.symbol(), Symbol::Function(id) if shim_ids.contains(&id));
+            if !is_shim {
+                imports.push(import.clone());
+            }
+        }
+        linked.push(Object::from_batches(object.into_batches(), imports));
+    }
+    linked.push(Object::new(adapters, Vec::new()));
+    Ok((linked, dll_symbols))
+}
+
+#[partial]
+fn define_windows(
+    types: &mut Types<'_>,
+    crossing: &Crossing,
+    iat_slot: usize,
+) -> Result<Definition, Error> {
+    let plan = Plan::new(types, crossing).ok_or(Error(crossing.name().clone()))?;
+    let code = windows::call_iat(&plan, iat_slot).ok_or(Error(crossing.name().clone()))?;
+    let name = foreign::adapter_name(crossing.name().as_str());
+    Ok(Definition::new(
+        Declaration::foreign(name.as_str()),
+        Contents::Code(code),
+    ))
 }
 
 fn declare_functions(objects: &[Object], crossings: &[Crossing]) -> Vec<Declaration> {

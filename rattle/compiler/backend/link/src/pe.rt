@@ -4,7 +4,8 @@
 //! Writes a standalone PE32+ (x86-64 Windows console) executable.
 //!
 //! Layout matches `link::section::Sizes` with both `FileAlignment` and `SectionAlignment` set to
-//! 4096 bytes, followed by a single `.idata` page placed virtually at `Marker::LocalsEnd`:
+//! 4096 bytes, followed by a dynamically-sized `.idata` section placed virtually at
+//! `Marker::LocalsEnd`:
 //!
 //! | Section  | Rights | VirtualAddress | PointerToRawData | Contents                                        |
 //! |----------|--------|----------------|------------------|-------------------------------------------------|
@@ -41,15 +42,10 @@ const SCN_RDATA: u32 = 0x4000_0040; // CNT_INITIALIZED_DATA | MEM_READ
 const SCN_TEXT: u32 = 0x6000_0020; // CNT_CODE | MEM_EXECUTE | MEM_READ
 const SCN_DATA: u32 = 0xC000_0040; // CNT_INITIALIZED_DATA | MEM_READ | MEM_WRITE
 
-const IAT_OFFSET: usize = 0x00;
-const IDT_OFFSET: usize = 0x100;
-const ILT_OFFSET: usize = 0x140;
-const NAMES_OFFSET: usize = 0x240;
-const IAT_SLOTS: usize = 32;
-const IAT_BYTES: usize = IAT_SLOTS * 8; // 256 bytes
-const IDT_BYTES: usize = 3 * 20; // 60 bytes
+const SYNCH_FIRST_SLOT: usize = 28;
+pub const DLL_FIRST_SLOT: usize = 32;
 
-const KERNEL32_NAMES: [&str; 22] = [
+const KERNEL32_NAMES: [&str; 27] = [
     "ExitProcess",
     "GetStdHandle",
     "WriteFile",
@@ -72,6 +68,11 @@ const KERNEL32_NAMES: [&str; 22] = [
     "GetCommandLineA",
     "GetEnvironmentStringsA",
     "FreeEnvironmentStringsA",
+    "CreateDirectoryA",
+    "FindFirstFileA",
+    "FindNextFileA",
+    "FindClose",
+    "SetEndOfFile",
 ];
 
 const SYNCH_NAMES: [&str; 3] = [
@@ -84,26 +85,62 @@ const SYNCH_NAMES: [&str; 3] = [
 /// sections starting at offset/RVA `PAGE_BYTES`).
 #[partial]
 pub fn write(sizes: &Sizes, entry: u64, body: Rope) -> Rope {
+    write_with_dll(sizes, entry, body, None)
+}
+
+/// Emits a PE32+ executable with an optional extra DLL whose imported symbols occupy IAT slots
+/// starting at [`DLL_FIRST_SLOT`].
+#[partial]
+pub fn write_with_dll(
+    sizes: &Sizes,
+    entry: u64,
+    body: Rope,
+    dll: Option<(&str, &[String])>,
+) -> Rope {
     let idata_rva = sizes.locals_end() as u32;
-    let (idata_page, idata_used, import_dir_rva, import_dir_size) = build_idata(idata_rva);
+    let idata = build_idata(idata_rva, dll);
 
     let mut file = Rope::new();
     file.push(first_page(
         sizes,
         entry,
-        idata_used,
-        import_dir_rva,
-        import_dir_size,
+        idata.used,
+        idata.pages,
+        idata.iat_bytes,
+        idata.import_dir_rva,
+        idata.import_dir_size,
     ));
     file.append(body);
-    file.push(idata_page);
+    file.push(idata.bytes);
     file
 }
 
+#[derive(Drop)]
+struct Idata {
+    bytes: Vec<u8>,
+    used: u32,
+    pages: u32,
+    iat_bytes: u32,
+    import_dir_rva: u32,
+    import_dir_size: u32,
+}
+
+fn align_up(value: usize, align: usize) -> usize {
+    let rem = value % align;
+    if rem == 0 {
+        value
+    } else {
+        value + (align - rem)
+    }
+}
+
+#[partial]
 fn first_page(
     sizes: &Sizes,
     entry: u64,
     idata_used: u32,
+    idata_pages: u32,
+    iat_bytes: u32,
     import_dir_rva: u32,
     import_dir_size: u32,
 ) -> Vec<u8> {
@@ -139,7 +176,7 @@ fn first_page(
     out.push(14); // MajorLinkerVersion
     out.push(0); // MinorLinkerVersion
     put_u32(&mut out, data_rva - text_rva); // SizeOfCode
-    put_u32(&mut out, (text_rva - page) + (bss_rva - data_rva) + page); // SizeOfInitializedData
+    put_u32(&mut out, (text_rva - page) + (bss_rva - data_rva) + idata_pages); // SizeOfInitializedData
     put_u32(&mut out, locals_end - bss_rva); // SizeOfUninitializedData
     put_u32(&mut out, entry as u32); // AddressOfEntryPoint
     put_u32(&mut out, text_rva); // BaseOfCode
@@ -153,7 +190,7 @@ fn first_page(
     put_u16(&mut out, 6); // MajorSubsystemVersion
     put_u16(&mut out, 0); // MinorSubsystemVersion
     put_u32(&mut out, 0); // Win32VersionValue
-    put_u32(&mut out, locals_end + page); // SizeOfImage
+    put_u32(&mut out, locals_end + idata_pages); // SizeOfImage
     put_u32(&mut out, page); // SizeOfHeaders
     put_u32(&mut out, 0); // CheckSum
     put_u16(&mut out, SUBSYSTEM_WINDOWS_CUI);
@@ -172,7 +209,7 @@ fn first_page(
             put_u32(&mut out, import_dir_size);
         } else if index == 12 {
             put_u32(&mut out, locals_end);
-            put_u32(&mut out, IAT_BYTES as u32);
+            put_u32(&mut out, iat_bytes);
         } else {
             put_u32(&mut out, 0);
             put_u32(&mut out, 0);
@@ -212,7 +249,7 @@ fn first_page(
         b".idata\0\0",
         idata_used,
         locals_end,
-        page,
+        idata_pages,
         bss_rva,
         SCN_DATA,
     );
@@ -221,62 +258,113 @@ fn first_page(
     out
 }
 
-fn build_idata(idata_rva: u32) -> (Vec<u8>, u32, u32, u32) {
-    let mut page = vec![0u8; PAGE_BYTES as usize];
-    let mut cursor = NAMES_OFFSET;
+#[partial]
+fn build_idata(idata_rva: u32, dll: Option<(&str, &[String])>) -> Idata {
+    let extra_len = match dll {
+        Some((_, names)) => names.len(),
+        None => 0,
+    };
+    let has_dll = dll.is_some();
+    let total_iat_slots = if has_dll {
+        DLL_FIRST_SLOT + extra_len + 1
+    } else {
+        DLL_FIRST_SLOT
+    };
+    let iat_bytes = total_iat_slots * 8;
+    let idt_offset = align_up(iat_bytes, 16);
+    let idt_bytes = if has_dll { 4 * 20 } else { 3 * 20 };
+    let ilt_offset = align_up(idt_offset + idt_bytes, 16);
+    let names_offset = align_up(ilt_offset + iat_bytes, 16);
 
-    let dll0_rva = idata_rva + cursor as u32;
-    cursor = write_cstr(&mut page, cursor, "KERNEL32.dll");
-    let dll1_rva = idata_rva + cursor as u32;
-    cursor = write_cstr(&mut page, cursor, "api-ms-win-core-synch-l1-2-0.dll");
-    if cursor % 2 != 0 {
-        cursor += 1;
+    let mut bytes = vec![0u8; names_offset];
+    let dll0_rva = idata_rva + bytes.len() as u32;
+    push_cstr(&mut bytes, "KERNEL32.dll");
+    let dll1_rva = idata_rva + bytes.len() as u32;
+    push_cstr(&mut bytes, "api-ms-win-core-synch-l1-2-0.dll");
+    let dll2_rva = match dll {
+        Some((dll_name, _)) => {
+            let rva = idata_rva + bytes.len() as u32;
+            push_cstr(&mut bytes, dll_name);
+            rva
+        }
+        None => 0,
+    };
+    if bytes.len() % 2 != 0 {
+        bytes.push(0);
     }
 
-    // DLL 0 entries -> IAT slots 0..21 (slot 22 stays 0).
+    // DLL 0 entries -> IAT slots 0..26 (slot 27 stays 0).
     let mut slot = 0usize;
     for name in &KERNEL32_NAMES {
-        let hint_rva = idata_rva + cursor as u32;
-        cursor = write_hint_name(&mut page, cursor, name);
-        set_u64(&mut page, IAT_OFFSET + slot * 8, hint_rva as u64);
-        set_u64(&mut page, ILT_OFFSET + slot * 8, hint_rva as u64);
+        let hint_rva = idata_rva + bytes.len() as u32;
+        push_hint_name(&mut bytes, name);
+        set_u64(&mut bytes, slot * 8, hint_rva as u64);
+        set_u64(&mut bytes, ilt_offset + slot * 8, hint_rva as u64);
         slot += 1;
     }
 
-    // DLL 1 entries -> IAT slots 24..26 (slot 27 stays 0).
-    slot = 24;
+    // DLL 1 entries -> IAT slots 28..30 (slot 31 stays 0).
+    slot = SYNCH_FIRST_SLOT;
     for name in &SYNCH_NAMES {
-        let hint_rva = idata_rva + cursor as u32;
-        cursor = write_hint_name(&mut page, cursor, name);
-        set_u64(&mut page, IAT_OFFSET + slot * 8, hint_rva as u64);
-        set_u64(&mut page, ILT_OFFSET + slot * 8, hint_rva as u64);
+        let hint_rva = idata_rva + bytes.len() as u32;
+        push_hint_name(&mut bytes, name);
+        set_u64(&mut bytes, slot * 8, hint_rva as u64);
+        set_u64(&mut bytes, ilt_offset + slot * 8, hint_rva as u64);
         slot += 1;
+    }
+
+    // Optional extra DLL entries -> IAT slots 32..(32 + len - 1) (last slot stays 0).
+    if let Some((_, names)) = dll {
+        slot = DLL_FIRST_SLOT;
+        for name in names {
+            let hint_rva = idata_rva + bytes.len() as u32;
+            push_hint_name(&mut bytes, name.as_str());
+            set_u64(&mut bytes, slot * 8, hint_rva as u64);
+            set_u64(&mut bytes, ilt_offset + slot * 8, hint_rva as u64);
+            slot += 1;
+        }
     }
 
     // Import Descriptor 0 (KERNEL32.dll).
     write_import_descriptor(
-        &mut page,
-        IDT_OFFSET,
-        idata_rva + ILT_OFFSET as u32,
+        &mut bytes,
+        idt_offset,
+        idata_rva + ilt_offset as u32,
         dll0_rva,
-        idata_rva + IAT_OFFSET as u32,
+        idata_rva,
     );
     // Import Descriptor 1 (api-ms-win-core-synch-l1-2-0.dll).
     write_import_descriptor(
-        &mut page,
-        IDT_OFFSET + 20,
-        idata_rva + (ILT_OFFSET + 24 * 8) as u32,
+        &mut bytes,
+        idt_offset + 20,
+        idata_rva + (ilt_offset + SYNCH_FIRST_SLOT * 8) as u32,
         dll1_rva,
-        idata_rva + (IAT_OFFSET + 24 * 8) as u32,
+        idata_rva + (SYNCH_FIRST_SLOT * 8) as u32,
     );
-    // Descriptor 2 is already zeroed.
+    // Optional Import Descriptor 2 (extra DLL).
+    if has_dll {
+        write_import_descriptor(
+            &mut bytes,
+            idt_offset + 40,
+            idata_rva + (ilt_offset + DLL_FIRST_SLOT * 8) as u32,
+            dll2_rva,
+            idata_rva + (DLL_FIRST_SLOT * 8) as u32,
+        );
+    }
+    // Trailing descriptor is already zeroed.
 
-    (
-        page,
-        cursor as u32,
-        idata_rva + IDT_OFFSET as u32,
-        IDT_BYTES as u32,
-    )
+    let used = bytes.len();
+    let pages = align_up(used, PAGE_BYTES as usize);
+    bytes.resize(pages, 0);
+
+    Idata {
+        bytes,
+        used: used as u32,
+        pages: pages as u32,
+        iat_bytes: iat_bytes as u32,
+        import_dir_rva: idata_rva + idt_offset as u32,
+        import_dir_size: idt_bytes as u32,
+    }
 }
 
 fn write_section(
@@ -300,36 +388,33 @@ fn write_section(
     put_u32(out, characteristics);
 }
 
+#[partial]
 fn write_import_descriptor(
-    page: &mut [u8],
+    bytes: &mut [u8],
     offset: usize,
     ilt_rva: u32,
     name_rva: u32,
     iat_rva: u32,
 ) {
-    set_u32(page, offset, ilt_rva);
-    set_u32(page, offset + 4, 0);
-    set_u32(page, offset + 8, 0);
-    set_u32(page, offset + 12, name_rva);
-    set_u32(page, offset + 16, iat_rva);
+    set_u32(bytes, offset, ilt_rva);
+    set_u32(bytes, offset + 4, 0);
+    set_u32(bytes, offset + 8, 0);
+    set_u32(bytes, offset + 12, name_rva);
+    set_u32(bytes, offset + 16, iat_rva);
 }
 
-fn write_cstr(page: &mut [u8], offset: usize, text: &str) -> usize {
-    let bytes = text.as_bytes();
-    page[offset..offset + bytes.len()].copy_from_slice(bytes);
-    page[offset + bytes.len()] = 0;
-    offset + bytes.len() + 1
+fn push_cstr(bytes: &mut Vec<u8>, text: &str) {
+    bytes.extend_from_slice(text.as_bytes());
+    bytes.push(0);
 }
 
-fn write_hint_name(page: &mut [u8], offset: usize, name: &str) -> usize {
+fn push_hint_name(bytes: &mut Vec<u8>, name: &str) {
     // 2-byte zero hint, then NUL-terminated ASCII name, padded to 2-byte alignment.
-    page[offset] = 0;
-    page[offset + 1] = 0;
-    let end = write_cstr(page, offset + 2, name);
-    if end % 2 != 0 {
-        end + 1
-    } else {
-        end
+    bytes.push(0);
+    bytes.push(0);
+    push_cstr(bytes, name);
+    if bytes.len() % 2 != 0 {
+        bytes.push(0);
     }
 }
 
@@ -345,10 +430,12 @@ fn put_u64(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-fn set_u32(page: &mut [u8], offset: usize, value: u32) {
-    page[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+#[partial]
+fn set_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-fn set_u64(page: &mut [u8], offset: usize, value: u64) {
-    page[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+#[partial]
+fn set_u64(bytes: &mut [u8], offset: usize, value: u64) {
+    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }

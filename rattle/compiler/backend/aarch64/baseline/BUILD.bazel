@@ -1,0 +1,35 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_binary", "rattle_library")
+
+rattle_library(
+    name = "aarch64_baseline",
+    srcs = [
+        "src/abi.rt",
+        "src/lib.rt",
+        "src/lower.rt",
+        "src/runtime.rt",
+    ],
+    deps = [
+        "//compiler/backend/aarch64",
+        "//compiler/backend/abi/layout",
+        "//compiler/backend/bodies:mir_library",
+        "//compiler/backend/codegen",
+        "//compiler/base",
+        "//compiler/cli/header:file_header",
+        "//compiler/encoding",
+        "//compiler/limits",
+        "//compiler/mir",
+        "//library/std",
+    ],
+)
+
+rattle_binary(
+    name = "rattle_arm64",
+    srcs = ["src/main.rt"],
+    deps = [
+        ":aarch64_baseline",
+        "//library/std",
+    ],
+)

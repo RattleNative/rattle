@@ -20,7 +20,6 @@ use std::fs::File;
 use std::io;
 use std::io::Read;
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -166,6 +165,33 @@ pub(crate) struct Stored {
     length: usize,
 }
 
+#[cfg(unix)]
+fn file_read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn file_read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt as _;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(n) => {
+                offset = offset.saturating_add(n as u64);
+                buf = &mut buf[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 impl Stored {
     pub(crate) fn open(path: &str, start: u64, length: u64) -> Option<Stored> {
         let file = File::open(path).ok()?;
@@ -185,7 +211,7 @@ impl Bytes for Stored {
     }
 
     fn read(&self, to: &mut [u8], at: usize) -> io::Result<()> {
-        self.file.read_exact_at(to, self.start + at as u64)
+        file_read_exact_at(&self.file, to, self.start + at as u64)
     }
 }
 

@@ -1,0 +1,226 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Minimal ARM64 macOS runtime routines emitted directly via `aarch64::Assembler`:
+//! - `_start`: calls `prog::main` and passes its `u8` result to `_exit`
+//! - `rattle_copy`: overlap-safe byte copy (`memmove`)
+//! - `rattle_fill`: byte fill (`memset`)
+//! - `rattle_compare`: unsigned lexicographical byte compare (`-1`, `0`, `1`)
+//! - `_panic`: traps with `brk #1`
+
+use aarch64::inst::{
+    Cond, Inst, MemAddr, PairMode, Width, FP, LR, SP, X0, X1, X16, X2, X3, X4, X5, XZR,
+};
+use aarch64::{Assembler, Label};
+
+/// Labels and imported GOT slots for the minimal ARM64 macOS runtime.
+#[derive(Clone, Copy)]
+pub struct Runtime {
+    pub imp_exit: usize,
+    pub imp_write: usize,
+    pub imp_mmap: usize,
+    pub imp_munmap: usize,
+    pub lbl_copy: Label,
+    pub lbl_fill: Label,
+    pub lbl_compare: Label,
+    pub lbl_panic: Label,
+}
+
+/// Allocate runtime labels (called before emitting `_start` or user functions).
+pub fn alloc_runtime(
+    asm: &mut Assembler,
+    imp_exit: usize,
+    imp_write: usize,
+    imp_mmap: usize,
+    imp_munmap: usize,
+) -> Runtime {
+    Runtime {
+        imp_exit,
+        imp_write,
+        imp_mmap,
+        imp_munmap,
+        lbl_copy: asm.new_label(),
+        lbl_fill: asm.new_label(),
+        lbl_compare: asm.new_label(),
+        lbl_panic: asm.new_label(),
+    }
+}
+
+/// Emit `_start` at the current assembler offset, calling `main_label` and exiting with its `u8` return value.
+/// Returns the byte offset of `_start` inside `__text`.
+pub fn emit_entry(asm: &mut Assembler, rt: &Runtime, main_label: Label) -> usize {
+    while asm.offset() % 16 != 0 {
+        asm.emit(Inst::Nop);
+    }
+    let entry_off = asm.offset();
+    asm.emit(Inst::Stp {
+        width: Width::W64,
+        rt1: FP,
+        rt2: LR,
+        base: SP,
+        offset: -16,
+        mode: PairMode::PreIndex,
+    });
+    asm.emit(Inst::MovSp {
+        width: Width::W64,
+        rd: FP,
+        rn: SP,
+    });
+    asm.bl_label(main_label);
+    asm.emit(Inst::Uxtb { rd: X0, rn: X0 });
+    asm.call_import(X16, rt.imp_exit);
+    asm.emit(Inst::Brk { imm16: 1 });
+    entry_off
+}
+
+/// Emit the helper routines (`rattle_copy`, `rattle_fill`, `rattle_compare`, `_panic`).
+pub fn emit_helpers(asm: &mut Assembler, rt: &Runtime) {
+    // 1. rattle_copy(dst: x0, src: x1, len: x2) -> x0 (dst)
+    while asm.offset() % 4 != 0 {
+        asm.emit(Inst::Nop);
+    }
+    asm.bind(rt.lbl_copy);
+    let copy_done = asm.new_label();
+    let copy_bwd = asm.new_label();
+    let copy_fwd_loop = asm.new_label();
+    let copy_bwd_loop = asm.new_label();
+
+    asm.cbz_label(Width::W64, X2, copy_done);
+    asm.emit(Inst::CmpReg {
+        width: Width::W64,
+        rn: X0,
+        rm: X1,
+    });
+    asm.b_cond_label(Cond::Eq, copy_done);
+    asm.b_cond_label(Cond::Hi, copy_bwd);
+
+    // Forward copy: x3 = dst, x4 = len
+    asm.emit(Inst::MovReg { width: Width::W64, rd: X3, rm: X0 });
+    asm.emit(Inst::MovReg { width: Width::W64, rd: X4, rm: X2 });
+    asm.bind(copy_fwd_loop);
+    asm.emit(Inst::Ldrb {
+        rt: X5,
+        addr: MemAddr::PostIndex { base: X1, offset: 1 },
+    });
+    asm.emit(Inst::Strb {
+        rt: X5,
+        addr: MemAddr::PostIndex { base: X3, offset: 1 },
+    });
+    asm.emit(Inst::SubsImm {
+        width: Width::W64,
+        rd: X4,
+        rn: X4,
+        imm12: 1,
+        shift12: false,
+    });
+    asm.b_cond_label(Cond::Ne, copy_fwd_loop);
+    asm.b_label(copy_done);
+
+    // Backward copy: start from dst + len and src + len
+    asm.bind(copy_bwd);
+    asm.emit(Inst::AddReg {
+        width: Width::W64,
+        rd: X3,
+        rn: X0,
+        rm: X2,
+        shift: aarch64::Shift::Lsl,
+        amount: 0,
+    });
+    asm.emit(Inst::AddReg {
+        width: Width::W64,
+        rd: X1,
+        rn: X1,
+        rm: X2,
+        shift: aarch64::Shift::Lsl,
+        amount: 0,
+    });
+    asm.emit(Inst::MovReg { width: Width::W64, rd: X4, rm: X2 });
+    asm.bind(copy_bwd_loop);
+    asm.emit(Inst::Ldrb {
+        rt: X5,
+        addr: MemAddr::PreIndex { base: X1, offset: -1 },
+    });
+    asm.emit(Inst::Strb {
+        rt: X5,
+        addr: MemAddr::PreIndex { base: X3, offset: -1 },
+    });
+    asm.emit(Inst::SubsImm {
+        width: Width::W64,
+        rd: X4,
+        rn: X4,
+        imm12: 1,
+        shift12: false,
+    });
+    asm.b_cond_label(Cond::Ne, copy_bwd_loop);
+
+    asm.bind(copy_done);
+    asm.ret();
+
+    // 2. rattle_fill(dst: x0, byte: x1, len: x2) -> x0 (dst)
+    asm.bind(rt.lbl_fill);
+    let fill_done = asm.new_label();
+    let fill_loop = asm.new_label();
+    asm.cbz_label(Width::W64, X2, fill_done);
+    asm.emit(Inst::MovReg { width: Width::W64, rd: X3, rm: X0 });
+    asm.emit(Inst::MovReg { width: Width::W64, rd: X4, rm: X2 });
+    asm.bind(fill_loop);
+    asm.emit(Inst::Strb {
+        rt: X1,
+        addr: MemAddr::PostIndex { base: X3, offset: 1 },
+    });
+    asm.emit(Inst::SubsImm {
+        width: Width::W64,
+        rd: X4,
+        rn: X4,
+        imm12: 1,
+        shift12: false,
+    });
+    asm.b_cond_label(Cond::Ne, fill_loop);
+    asm.bind(fill_done);
+    asm.ret();
+
+    // 3. rattle_compare(a: x0, b: x1, len: x2) -> x0 (-1, 0, or 1)
+    asm.bind(rt.lbl_compare);
+    let cmp_eq = asm.new_label();
+    let cmp_lt = asm.new_label();
+    let cmp_gt = asm.new_label();
+    let cmp_loop = asm.new_label();
+    asm.cbz_label(Width::W64, X2, cmp_eq);
+    asm.bind(cmp_loop);
+    asm.emit(Inst::Ldrb {
+        rt: X3,
+        addr: MemAddr::PostIndex { base: X0, offset: 1 },
+    });
+    asm.emit(Inst::Ldrb {
+        rt: X4,
+        addr: MemAddr::PostIndex { base: X1, offset: 1 },
+    });
+    asm.emit(Inst::CmpReg {
+        width: Width::W32,
+        rn: X3,
+        rm: X4,
+    });
+    asm.b_cond_label(Cond::Cc, cmp_lt);
+    asm.b_cond_label(Cond::Hi, cmp_gt);
+    asm.emit(Inst::SubsImm {
+        width: Width::W64,
+        rd: X2,
+        rn: X2,
+        imm12: 1,
+        shift12: false,
+    });
+    asm.b_cond_label(Cond::Ne, cmp_loop);
+    asm.bind(cmp_eq);
+    asm.emit(Inst::MovReg { width: Width::W64, rd: X0, rm: XZR });
+    asm.ret();
+    asm.bind(cmp_lt);
+    asm.emit(Inst::MovN { width: Width::W64, rd: X0, imm16: 0, hw: 0 }); // -1
+    asm.ret();
+    asm.bind(cmp_gt);
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X0, imm16: 1, hw: 0 }); // +1
+    asm.ret();
+
+    // 4. _panic: trap immediately
+    asm.bind(rt.lbl_panic);
+    asm.emit(Inst::Brk { imm16: 1 });
+}

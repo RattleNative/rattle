@@ -213,6 +213,7 @@ pub enum Inst {
     Neg { width: Width, rd: Reg, rm: Reg },
     Mvn { width: Width, rd: Reg, rm: Reg },
     Csel { width: Width, rd: Reg, rn: Reg, rm: Reg, cond: Cond },
+    Cset { width: Width, rd: Reg, cond: Cond },
 
     // Shifts & bitfield moves
     Ubfm { width: Width, rd: Reg, rn: Reg, immr: u8, imms: u8 },

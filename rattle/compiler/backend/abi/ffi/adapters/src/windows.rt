@@ -1,0 +1,199 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Win64 x64 ABI adapters for calling imported DLL functions through the PE `.idata` IAT at
+//! `Marker::LocalsEnd`.
+//!
+//! Rattle passes integer/pointer arguments in `rdi, rsi, rdx, rcx, r8, r9`, then `[rsp+8], ...`,
+//! and receives up to 16-byte results in `rax, rdx`.
+//! Win64 passes integer/pointer arguments in `rcx, rdx, r8, r9`, then `[rsp+32], ...`, requires a
+//! 32-byte shadow space and 16-byte `rsp` alignment before `call`, has no red zone, and returns
+//! non-1/2/4/8-byte aggregates (such as 16-byte `Slice<u8>`) via a hidden `sret` pointer in `rcx`
+//! (shifting explicit arguments right by 1).
+
+use crate::classes::Value;
+use crate::plan::{Plan, Slot, aligned};
+use assembler::AluOp::{Add, And, Cmp, Sub};
+use assembler::Instruction::{
+    Alu, CallIndirect, Lea, Mov, MovAbs, Ret, SignExtend, Store, ZeroExtend,
+};
+use assembler::Register::{R8, R9, R11, R15, Rax, Rbp, Rcx, Rdi, Rdx, Rsi, Rsp};
+use assembler::RelativeOp::{JumpIf, LoadAddress};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::Width::{Bits8, Bits16, Bits32, Bits64};
+use assembler::{Address, Assembler, Condition, Register};
+use object::{Code, Marker, Runtime, Symbol};
+
+const SHADOW_BYTES: u64 = 32;
+const SAVED_BYTES: u64 = 6 * 8; // rdi, rsi, rdx, rcx, r8, r9
+const SRET_BYTES: u64 = 16;
+
+const WIN_WORD_REGS: [Register; 4] = [Rcx, Rdx, R8, R9];
+const RATTLE_WORD_REGS: [Register; 6] = [Rdi, Rsi, Rdx, Rcx, R8, R9];
+
+/// Emits a Win64 adapter calling IAT slot `iat_slot` (8-byte entry offset from `Marker::LocalsEnd`).
+pub fn call_iat(plan: &Plan, iat_slot: usize) -> Option<Code> {
+    let returned = plan.returned;
+    if returned.is_float || returned.size > SRET_BYTES {
+        return None;
+    }
+    let uses_sret = returned.size > 8
+        || (returned.size != 0
+            && returned.size != 1
+            && returned.size != 2
+            && returned.size != 4
+            && returned.size != 8);
+    if uses_sret && returned.size != SRET_BYTES {
+        return None;
+    }
+
+    let pieces = plan.arguments.as_slice();
+    for &piece in pieces {
+        if piece.value.is_float || piece.value.is_large() || piece.value.size > 8 {
+            return None;
+        }
+    }
+
+    let arg_shift = if uses_sret { 1usize } else { 0usize };
+    let total_win_args = pieces.len().checked_add(arg_shift)?;
+    let out_stack_bytes = if total_win_args > 4 {
+        ((total_win_args - 4) as u64).checked_mul(8)?
+    } else {
+        0
+    };
+
+    let saved_offset = aligned(SHADOW_BYTES.saturating_add(out_stack_bytes));
+    let sret_offset = aligned(saved_offset.saturating_add(SAVED_BYTES));
+    let frame_size = aligned(if uses_sret {
+        sret_offset.saturating_add(SRET_BYTES)
+    } else {
+        sret_offset
+    });
+    let frame_alloc = frame_size.checked_add(8)?;
+    let slot_byte_offset = i32::try_from(iat_slot.checked_mul(8)?).ok()?;
+    let frame_i32 = i32::try_from(frame_size).ok()?;
+    let alloc_i32 = i32::try_from(frame_alloc).ok()?;
+    let saved_i32 = i32::try_from(saved_offset).ok()?;
+    let sret_i32 = i32::try_from(sret_offset).ok()?;
+
+    let mut asm = Assembler::new();
+
+    // Allocate frame BEFORE writing anything below entry rsp (Win64 has no red zone).
+    // At entry, rsp % 16 == 8; subtracting (frame_size + 8) yields 16-byte aligned rsp.
+    asm.emit(Mov(Rax, Reg(Rsp)));
+    asm.emit(Alu(Sub, Rax, Imm(alloc_i32)));
+    asm.emit(Alu(Cmp, Rax, Reg(R15)));
+    asm.refer(JumpIf(Condition::Less), Symbol::Runtime(Runtime::Overflow));
+    asm.emit(Mov(Rsp, Reg(Rax)));
+
+    // Save old rbp at [rsp + frame_size] (== entry_rsp - 8), set rbp there so incoming stack
+    // arguments are at [rbp + 16 + offset].
+    asm.emit(Store(Bits64, at(Rsp, frame_i32), Rbp));
+    asm.emit(Lea(Rbp, at(Rsp, frame_i32)));
+
+    // Save all 6 Rattle integer argument registers into the frame.
+    let mut reg_index = 0usize;
+    while reg_index < 6 {
+        asm.emit(Store(
+            Bits64,
+            at(Rsp, saved_i32 + (reg_index * 8) as i32),
+            RATTLE_WORD_REGS[reg_index],
+        ));
+        reg_index += 1;
+    }
+
+    // Populate Win64 stack arguments (win_idx >= 4) first, using rax as scratch.
+    let mut idx = 0usize;
+    while idx < pieces.len() {
+        let win_idx = idx + arg_shift;
+        if win_idx >= 4 {
+            let piece = pieces[idx];
+            load_arg(&mut asm, Rax, piece.ours, saved_i32, piece.value)?;
+            let out_off = i32::try_from(SHADOW_BYTES + ((win_idx - 4) as u64) * 8).ok()?;
+            asm.emit(Store(Bits64, at(Rsp, out_off), Rax));
+        }
+        idx += 1;
+    }
+
+    // Populate Win64 register arguments (win_idx < 4).
+    idx = 0;
+    while idx < pieces.len() {
+        let win_idx = idx + arg_shift;
+        if win_idx < 4 {
+            let piece = pieces[idx];
+            load_arg(
+                &mut asm,
+                WIN_WORD_REGS[win_idx],
+                piece.ours,
+                saved_i32,
+                piece.value,
+            )?;
+        }
+        idx += 1;
+    }
+
+    // If sret is needed, pass pointer to our 16-byte buffer as Win64 hidden arg 0 (rcx).
+    if uses_sret {
+        asm.emit(Lea(Rcx, at(Rsp, sret_i32)));
+    }
+
+    // Call the DLL IAT slot at Marker::LocalsEnd + iat_slot * 8.
+    asm.refer(LoadAddress(R11), Symbol::Marker(Marker::LocalsEnd));
+    asm.emit(Mov(R11, Mem(at(R11, slot_byte_offset))));
+    asm.emit(CallIndirect(R11));
+
+    // Unpack return value into Rattle's (rax, rdx) convention.
+    if uses_sret {
+        asm.emit(Mov(Rax, Mem(at(Rsp, sret_i32))));
+        asm.emit(Mov(Rdx, Mem(at(Rsp, sret_i32 + 8))));
+    } else if returned.size > 0 {
+        extend_value(&mut asm, Rax, returned);
+    }
+
+    // Epilogue: never read below rsp.
+    asm.emit(Mov(R11, Mem(at(Rbp, 0))));
+    asm.emit(Lea(Rsp, at(Rbp, 8)));
+    asm.emit(Mov(Rbp, Reg(R11)));
+    asm.emit(Ret);
+
+    asm.finish().ok()
+}
+
+fn load_arg(
+    asm: &mut Assembler,
+    to: Register,
+    slot: Slot,
+    saved_i32: i32,
+    value: Value,
+) -> Option<()> {
+    let addr = match slot {
+        Slot::Word(index) => at(Rsp, saved_i32 + (index as i32) * 8),
+        Slot::Stack(offset) => at(Rbp, 16i32.checked_add(i32::try_from(offset).ok()?)?),
+        Slot::Float(_) => return None,
+    };
+    asm.emit(Mov(to, Mem(addr)));
+    extend_value(asm, to, value);
+    Some(())
+}
+
+fn extend_value(asm: &mut Assembler, reg: Register, value: Value) {
+    if value.is_bool {
+        asm.emit(Alu(And, reg, Imm(1)));
+        return;
+    }
+    let width = match value.size {
+        1 => Bits8,
+        2 => Bits16,
+        4 => Bits32,
+        _ => return,
+    };
+    asm.emit(if value.is_signed {
+        SignExtend(reg, width)
+    } else {
+        ZeroExtend(reg, width)
+    });
+}
+
+fn at(base: Register, offset: i32) -> Address {
+    Address { base, offset }
+}

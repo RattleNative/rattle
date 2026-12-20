@@ -12,7 +12,7 @@ pub mod inst;
 pub mod macho;
 pub mod sha256;
 
-pub use assembler::{Assembler, Label, RelocKind, Relocation};
+pub use assembler::{Assembler, Label, RelocKind, RelocTarget, Relocation};
 pub use encode::{encode_inst, push_u32_le};
 pub use inst::{Cond, DReg, Inst, MemAddr, PairMode, Reg, Shift, Width};
 pub use macho::{MachoBuilder, MachoError};
