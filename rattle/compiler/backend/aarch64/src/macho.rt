@@ -696,7 +696,7 @@ impl MachoBuilder {
         push_u32_le(&mut out, LC_MAIN);
         push_u32_le(&mut out, 24);
         push_u64_le(&mut out, (text_off + self.entry_offset) as u64);
-        push_u64_le(&mut out, 0); // default stack size
+        push_u64_le(&mut out, 32 * 1024 * 1024); // 32 MiB main-thread stack for baseline frames
 
         // 15. LC_LOAD_DYLIB (/usr/lib/libSystem.B.dylib)
         push_u32_le(&mut out, LC_LOAD_DYLIB);

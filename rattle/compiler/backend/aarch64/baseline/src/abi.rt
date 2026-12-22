@@ -149,7 +149,7 @@ pub fn scalar_size(types: &Types<'_>, ty: Concrete) -> Option<u64> {
 pub fn layout_of(types: &mut Types<'_>, ty: Concrete) -> Result<Layout, String> {
     types
         .layout(ty)
-        .map_err(|_| String::from("error: failed to compute layout for MIR type"))
+        .map_err(|e| format!("error: failed to compute layout for MIR type {:?} ({:?})", types.view(ty), e))
 }
 
 /// Compute `ParamAbi` list and `ReturnMode` for a function signature (shared by caller and callee).

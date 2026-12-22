@@ -5,6 +5,28 @@ Research preview. Not maintained and not accepting contributions.
 > [!WARNING]
 > Rattle is not security audited, so it should not be used for deployment or verification of untrusted or malicious code.
 
+## RattleNative: Cross-Platform Native Ports
+
+[`RattleNative/rattle`](https://github.com/RattleNative/rattle) is a fork of [`anthropics/rattle`](https://github.com/anthropics/rattle) adding pure-native, self-contained Windows x86-64 and macOS ARM64 (Apple Silicon) targets ("Route B"): no LLVM, no external assembler or linker, and no external `codesign` tool.
+
+| Platform | Native Architecture | Key Components |
+|---|---|---|
+| **Windows x86-64** | PE32+ emission + Win64 ABI + native runtime + `antt_facade.dll` FFI | [`rattle/compiler/backend/link/src/pe.rt`](rattle/compiler/backend/link/src/pe.rt), [`rattle/compiler/backend/runtime/src/windows.rt`](rattle/compiler/backend/runtime/src/windows.rt), [`rattle/compiler/backend/abi/ffi/adapters/src/windows.rt`](rattle/compiler/backend/abi/ffi/adapters/src/windows.rt), [`rattle/bootstrap/win-dll/`](rattle/bootstrap/win-dll/) |
+| **macOS ARM64** | AArch64 encoder + 16 KiB Mach-O 64-bit + `LC_DYLD_CHAINED_FIXUPS` + embedded ad-hoc `LC_CODE_SIGNATURE` using pure-Rattle SHA-256 | [`rattle/compiler/backend/aarch64/src/`](rattle/compiler/backend/aarch64/src/), [`rattle/compiler/backend/aarch64/baseline/`](rattle/compiler/backend/aarch64/baseline/) |
+
+### Verified Milestones
+
+- **Windows x86-64 (Phase 1 M1–M4)**:
+  - Ported AnTT to Windows and implemented PE32+ output and Win64 runtime support (`bootstrap.exe`).
+  - Added `rattle.exe` + `antt_facade.dll` FFI integration and Win64 filesystem/process syscalls (`FILE_FLAG_BACKUP_SEMANTICS`, `sys_mkdir`, `sys_open`, `sys_stat`, `sys_rename`, `sys_unlink`, `sys_rmdir`).
+  - Verified the full 42-library AnTT proof pipeline (`RattleLinuxHost` / `:linux_logic`) and multi-crate `interface` → `contracts` → `theorem` → `typing` → `verdict --mir` + `mir` / `interpret` (`returned 42`) natively on Windows 11 x64.
+- **macOS ARM64 (Phase 2 M1–M3)**:
+  - Implemented the native AArch64 instruction encoder, 16 KiB Mach-O emitter with `LC_DYLD_CHAINED_FIXUPS`, and embedded ad-hoc `LC_CODE_SIGNATURE` via pure-Rattle SHA-256 (no `codesign`).
+  - Built the native AArch64 baseline MIR compiler (`rattle-arm64`) and full Darwin ARM64 runtime (TLS, dyld args, static init fixups, detached pthreads, ulock wait/wake, stat/errno/openat translation, scalar SIMD fallback, 128-bit arithmetic and `Wide` intrinsics, FP ops), passing `std_full.rt` natively without `codesign`.
+  - Verified full Apple Silicon native end-to-end compilation (Phase 2 M3): self-hosted `rattle-arm64-mac` (56 crates, 2.7 MB) and 76-crate `bootstrap-arm64` (50 MB, `--threads 4`) compiled `core` → `os` → `access` → `global` → `alloc` → `heap` → `std` → `std_full.rt` natively on macOS ARM64 into a 533 KiB self-signed Mach-O that passed all checks (`heap: ok`, `threads: total=2000`, `arg=hello-arg`, `fs: ok`, exit 0) with zero `codesign` or external tools.
+
+---
+
 Rattle is a Rust-like, dependently-typed language with the following goals:
 
 - **Correctness**: Rattle enables end-to-end verification of general-purpose programs, all the way down to their executable's bytes running on the target processor. It includes memory safety by default but scales up to functional correctness proofs of large systems, and it clearly states its assumptions on its environment.

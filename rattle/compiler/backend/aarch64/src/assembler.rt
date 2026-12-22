@@ -96,18 +96,11 @@ impl Assembler {
         Label { id }
     }
 
-    /// Bind `label` to the current byte offset and patch all forward references to it.
+    /// Bind `label` to the current byte offset.
+    /// Forward references are resolved in a single linear pass during `finish()`.
     pub fn bind(&mut self, label: Label) {
         let pos = self.bytes.len();
         self.labels[label.id] = Some(pos);
-        let mut i = 0;
-        while i < self.patches.len() {
-            let p = self.patches[i];
-            if p.label == label.id {
-                patch_local(&mut self.bytes, p.offset, pos, p.kind);
-            }
-            i += 1;
-        }
     }
 
     /// Create and immediately bind a new label at the current byte offset.
@@ -329,9 +322,17 @@ impl Assembler {
         Ok(())
     }
 
-    /// Consume the assembler, returning `(code_bytes, relocations)`.
-    pub fn finish(self) -> Result<(Vec<u8>, Vec<Relocation>), usize> {
+    /// Consume the assembler, resolving all forward patches in O(P), returning `(code_bytes, relocations)`.
+    pub fn finish(mut self) -> Result<(Vec<u8>, Vec<Relocation>), usize> {
         self.check_labels()?;
+        let mut i = 0;
+        while i < self.patches.len() {
+            let p = self.patches[i];
+            if let Some(target) = self.labels[p.label] {
+                patch_local(&mut self.bytes, p.offset, target, p.kind);
+            }
+            i += 1;
+        }
         Ok((self.bytes, self.relocs))
     }
 

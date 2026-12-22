@@ -10,8 +10,9 @@ use crate::abi::{
 };
 use crate::runtime::{alloc_runtime, emit_entry, emit_helpers, Runtime, RuntimeImports};
 use aarch64::inst::{
-    Cond, Inst, MemAddr, PairMode, Reg, Shift, Width, FP, LR, SP, X0, X1, X10, X11, X12, X13, X14,
-    X15, X16, X2, X28, X3, X4, X5, X6, X7, X8, X9, XZR,
+    Cond, D0, D1, D2, Inst, MemAddr, PairMode, Reg, Shift, Width, FP, LR, SP, X0, X1, X10, X11,
+    X12, X13, X14, X15, X16, X17, X19, X2, X20, X21, X22, X23, X24, X28, X3, X4, X5, X6, X7, X8,
+    X9, XZR,
 };
 use aarch64::{Assembler, Label, MachoBuilder, RelocTarget};
 use base::ItemId;
@@ -20,8 +21,8 @@ use layout::{Concrete, Environment, ItemMap, Types, View};
 use limits::CompilationConfig;
 use mir::{
     Arm, BinaryOp, Body, BulkOp, Constant, Declaration, Function, FunctionRef, GenericArg, IntTy,
-    Intrinsic, Local, Mask, Operand, Ordering, Place, Projection, Rvalue, Statement, Static,
-    ThreadLocal, Ty, UnaryOp, VectorOp, WideOp,
+    Intrinsic, Local, Mask, Mode, Operand, Ordering, Place, Projection, Rounding, Rvalue,
+    Statement, Static, ThreadLocal, Ty, UnaryOp, VectorOp, WideOp,
 };
 use std::collections::HashMap;
 
@@ -273,8 +274,12 @@ impl<'u, 't> ProgramState<'u, 't> {
                 Ok(())
             }
             Constant::Aggregate(_cty, variant, fields) => {
-                // Fast path for byte strings (`Constants::as_bytes`).
-                if let Some(raw_bytes) = fields.as_bytes() {
+                // Fast path for non-empty byte strings (`Constants::as_bytes`).
+                // Note: empty `fields` also returns `Some(&[])`, which must NOT skip writing
+                // the discriminant tag of a payloadless enum variant!
+                if let Some(raw_bytes) = fields.as_bytes()
+                    && !raw_bytes.is_empty()
+                {
                     let mut i = 0;
                     while i < raw_bytes.len() && base + i < buf.len() {
                         buf[base + i] = raw_bytes[i];
@@ -282,7 +287,7 @@ impl<'u, 't> ProgramState<'u, 't> {
                     }
                     return Ok(());
                 }
-                let shape = shape_of(self.types, ty)?;
+                let shape = shape_of(self.types, ty).map_err(|e| format!("{e} [const]"))?;
                 let tag = shape.tag();
                 let tag_off = tag.offset() as usize;
                 let tag_size = tag.size() as usize;
@@ -491,7 +496,7 @@ fn emit_sub_imm_u64(asm: &mut Assembler, rd: Reg, rn: Reg, imm: u64, scratch: Re
 }
 
 fn emit_fp_rel_addr(asm: &mut Assembler, rd: Reg, fp_offset: u64) {
-    emit_sub_imm_u64(asm, rd, FP, fp_offset, X15);
+    emit_sub_imm_u64(asm, rd, FP, fp_offset, X17);
 }
 
 /// Emit `SP = SP - frame_size` (handles `frame_size > 4095`).
@@ -566,7 +571,7 @@ fn emit_add_sp(asm: &mut Assembler, size: u64) {
     }
 }
 
-/// Load `size` bytes (`0`, `1`, `2`, `4`, `8`) from `[addr]` into `rd`.
+/// Load `size` bytes (`0..=8`) from `[addr]` into `rd` without reading past `size`.
 fn emit_load_scalar(asm: &mut Assembler, rd: Reg, addr: Reg, size: u64, signed: bool) {
     let mem = MemAddr::UnsignedOffset { base: addr, offset: 0 };
     match size {
@@ -585,6 +590,18 @@ fn emit_load_scalar(asm: &mut Assembler, rd: Reg, addr: Reg, size: u64, signed: 
                 asm.emit(Inst::Ldrh { rt: rd, addr: mem });
             }
         }
+        3 => {
+            asm.emit(Inst::Ldrh { rt: X17, addr: MemAddr::UnsignedOffset { base: addr, offset: 0 } });
+            asm.emit(Inst::Ldrb { rt: X13, addr: MemAddr::UnsignedOffset { base: addr, offset: 2 } });
+            asm.emit(Inst::OrrReg {
+                width: Width::W64,
+                rd,
+                rn: X17,
+                rm: X13,
+                shift: Shift::Lsl,
+                amount: 16,
+            });
+        }
         4 => {
             if signed {
                 asm.emit(Inst::Ldrsw { rt: rd, addr: mem });
@@ -592,18 +609,85 @@ fn emit_load_scalar(asm: &mut Assembler, rd: Reg, addr: Reg, size: u64, signed: 
                 asm.emit(Inst::Ldr { width: Width::W32, rt: rd, addr: mem });
             }
         }
+        5 => {
+            asm.emit(Inst::Ldr { width: Width::W32, rt: X17, addr: MemAddr::UnsignedOffset { base: addr, offset: 0 } });
+            asm.emit(Inst::Ldrb { rt: X13, addr: MemAddr::UnsignedOffset { base: addr, offset: 4 } });
+            asm.emit(Inst::OrrReg {
+                width: Width::W64,
+                rd,
+                rn: X17,
+                rm: X13,
+                shift: Shift::Lsl,
+                amount: 32,
+            });
+        }
+        6 => {
+            asm.emit(Inst::Ldr { width: Width::W32, rt: X17, addr: MemAddr::UnsignedOffset { base: addr, offset: 0 } });
+            asm.emit(Inst::Ldrh { rt: X13, addr: MemAddr::UnsignedOffset { base: addr, offset: 4 } });
+            asm.emit(Inst::OrrReg {
+                width: Width::W64,
+                rd,
+                rn: X17,
+                rm: X13,
+                shift: Shift::Lsl,
+                amount: 32,
+            });
+        }
+        7 => {
+            asm.emit(Inst::Ldr { width: Width::W32, rt: X17, addr: MemAddr::UnsignedOffset { base: addr, offset: 0 } });
+            asm.emit(Inst::Ldrh { rt: X13, addr: MemAddr::UnsignedOffset { base: addr, offset: 4 } });
+            asm.emit(Inst::OrrReg {
+                width: Width::W64,
+                rd: X17,
+                rn: X17,
+                rm: X13,
+                shift: Shift::Lsl,
+                amount: 32,
+            });
+            asm.emit(Inst::Ldrb { rt: X13, addr: MemAddr::UnsignedOffset { base: addr, offset: 6 } });
+            asm.emit(Inst::OrrReg {
+                width: Width::W64,
+                rd,
+                rn: X17,
+                rm: X13,
+                shift: Shift::Lsl,
+                amount: 48,
+            });
+        }
         _ => asm.emit(Inst::Ldr { width: Width::W64, rt: rd, addr: mem }),
     }
 }
 
-/// Store low `size` bytes (`0`, `1`, `2`, `4`, `8`) of `rs` to `[addr]`.
+/// Store low `size` bytes (`0..=8`) of `rs` to `[addr]` without writing past `size`.
 fn emit_store_scalar(asm: &mut Assembler, rs: Reg, addr: Reg, size: u64) {
     let mem = MemAddr::UnsignedOffset { base: addr, offset: 0 };
     match size {
         0 => {}
         1 => asm.emit(Inst::Strb { rt: rs, addr: mem }),
         2 => asm.emit(Inst::Strh { rt: rs, addr: mem }),
+        3 => {
+            asm.emit(Inst::Strh { rt: rs, addr: MemAddr::UnsignedOffset { base: addr, offset: 0 } });
+            asm.emit(Inst::LsrImm { width: Width::W64, rd: X17, rn: rs, shift: 16 });
+            asm.emit(Inst::Strb { rt: X17, addr: MemAddr::UnsignedOffset { base: addr, offset: 2 } });
+        }
         4 => asm.emit(Inst::Str { width: Width::W32, rt: rs, addr: mem }),
+        5 => {
+            asm.emit(Inst::Str { width: Width::W32, rt: rs, addr: MemAddr::UnsignedOffset { base: addr, offset: 0 } });
+            asm.emit(Inst::LsrImm { width: Width::W64, rd: X17, rn: rs, shift: 32 });
+            asm.emit(Inst::Strb { rt: X17, addr: MemAddr::UnsignedOffset { base: addr, offset: 4 } });
+        }
+        6 => {
+            asm.emit(Inst::Str { width: Width::W32, rt: rs, addr: MemAddr::UnsignedOffset { base: addr, offset: 0 } });
+            asm.emit(Inst::LsrImm { width: Width::W64, rd: X17, rn: rs, shift: 32 });
+            asm.emit(Inst::Strh { rt: X17, addr: MemAddr::UnsignedOffset { base: addr, offset: 4 } });
+        }
+        7 => {
+            asm.emit(Inst::Str { width: Width::W32, rt: rs, addr: MemAddr::UnsignedOffset { base: addr, offset: 0 } });
+            asm.emit(Inst::LsrImm { width: Width::W64, rd: X17, rn: rs, shift: 32 });
+            asm.emit(Inst::Strh { rt: X17, addr: MemAddr::UnsignedOffset { base: addr, offset: 4 } });
+            asm.emit(Inst::LsrImm { width: Width::W64, rd: X17, rn: rs, shift: 48 });
+            asm.emit(Inst::Strb { rt: X17, addr: MemAddr::UnsignedOffset { base: addr, offset: 6 } });
+        }
         _ => asm.emit(Inst::Str { width: Width::W64, rt: rs, addr: mem }),
     }
 }
@@ -762,7 +846,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
             Operand::Copy(local) => {
                 let slot = self.local_slot(local)?;
                 let signed = is_signed_scalar(self.st.types, slot.ty);
-                let addr_reg = if rd == X11 { X10 } else { X11 };
+                let addr_reg = X16;
                 emit_fp_rel_addr(&mut self.st.asm, addr_reg, slot.fp_offset);
                 emit_load_scalar(&mut self.st.asm, rd, addr_reg, slot.size, signed);
                 Ok(slot.ty)
@@ -809,7 +893,22 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                     return Ok(());
                 }
                 self.st.asm.mov_imm64(X10, bits);
-                emit_store_scalar(&mut self.st.asm, X10, dst_addr, lay.size());
+                if lay.size() == 16 {
+                    let signed = is_signed_scalar(self.st.types, cty);
+                    emit_store_scalar(&mut self.st.asm, X10, dst_addr, 8);
+                    if signed {
+                        self.st.asm.emit(Inst::AsrImm { width: Width::W64, rd: X10, rn: X10, shift: 63 });
+                    } else {
+                        self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X10, imm16: 0, hw: 0 });
+                    }
+                    self.st.asm.emit(Inst::Str {
+                        width: Width::W64,
+                        rt: X10,
+                        addr: MemAddr::UnsignedOffset { base: dst_addr, offset: 8 },
+                    });
+                } else {
+                    emit_store_scalar(&mut self.st.asm, X10, dst_addr, lay.size());
+                }
                 Ok(())
             }
             Operand::WideConstant(ty, bits) => {
@@ -837,6 +936,78 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
         }
     }
 
+    fn load_operand_pair(&mut self, lo: Reg, hi: Reg, op: Operand) -> Result<Concrete, String> {
+        match op {
+            Operand::Copy(local) => {
+                let slot = self.local_slot(local)?;
+                let signed = is_signed_scalar(self.st.types, slot.ty);
+                emit_fp_rel_addr(&mut self.st.asm, X16, slot.fp_offset);
+                if slot.size >= 16 {
+                    self.st.asm.emit(Inst::Ldr {
+                        width: Width::W64,
+                        rt: lo,
+                        addr: MemAddr::UnsignedOffset { base: X16, offset: 0 },
+                    });
+                    self.st.asm.emit(Inst::Ldr {
+                        width: Width::W64,
+                        rt: hi,
+                        addr: MemAddr::UnsignedOffset { base: X16, offset: 8 },
+                    });
+                } else {
+                    emit_load_scalar(&mut self.st.asm, lo, X16, slot.size, signed);
+                    if signed {
+                        self.st.asm.emit(Inst::AsrImm { width: Width::W64, rd: hi, rn: lo, shift: 63 });
+                    } else {
+                        self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: hi, imm16: 0, hw: 0 });
+                    }
+                }
+                Ok(slot.ty)
+            }
+            Operand::Constant(ty, bits) => {
+                let cty = self.resolve_ty(ty)?;
+                let lay = layout_of(self.st.types, cty)?;
+                let signed = is_signed_scalar(self.st.types, cty);
+                self.st.asm.mov_imm64(lo, bits);
+                emit_normalize_int(&mut self.st.asm, lo, lay.size(), signed);
+                if signed {
+                    self.st.asm.emit(Inst::AsrImm { width: Width::W64, rd: hi, rn: lo, shift: 63 });
+                } else {
+                    self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: hi, imm16: 0, hw: 0 });
+                }
+                Ok(cty)
+            }
+            Operand::WideConstant(ty, bits) => {
+                let cty = self.resolve_ty(ty)?;
+                self.st.asm.mov_imm64(lo, bits as u64);
+                self.st.asm.mov_imm64(hi, (bits >> 64) as u64);
+                Ok(cty)
+            }
+        }
+    }
+
+    fn store_pair_to_local(&mut self, lo: Reg, hi: Reg, local: Local) -> Result<(), String> {
+        let slot = self.local_slot(local)?;
+        if slot.size == 0 {
+            return Ok(());
+        }
+        emit_fp_rel_addr(&mut self.st.asm, X16, slot.fp_offset);
+        if slot.size >= 16 {
+            self.st.asm.emit(Inst::Str {
+                width: Width::W64,
+                rt: lo,
+                addr: MemAddr::UnsignedOffset { base: X16, offset: 0 },
+            });
+            self.st.asm.emit(Inst::Str {
+                width: Width::W64,
+                rt: hi,
+                addr: MemAddr::UnsignedOffset { base: X16, offset: 8 },
+            });
+        } else {
+            emit_store_scalar(&mut self.st.asm, lo, X16, slot.size);
+        }
+        Ok(())
+    }
+
     fn store_scalar_to_local(&mut self, rs: Reg, local: Local) -> Result<(), String> {
         let slot = self.local_slot(local)?;
         if slot.size == 0 {
@@ -857,7 +1028,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
             match proj {
                 Projection::Field(variant, field) => {
                     let _ = layout_of(self.st.types, cur_ty)?;
-                    let shape = shape_of(self.st.types, cur_ty)?;
+                    let shape = shape_of(self.st.types, cur_ty).map_err(|e| format!("{e} [field]"))?;
                     let Some((off, field_ty)) = shape.field(variant, field as u64) else {
                         return Err(String::from("error: invalid Field projection"));
                     };
@@ -908,7 +1079,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
     /// Emit variant-index extraction from the aggregate at `[addr_reg]` into `dst_reg`.
     fn emit_read_variant(&mut self, dst_reg: Reg, addr_reg: Reg, agg_ty: Concrete) -> Result<(), String> {
         let _ = layout_of(self.st.types, agg_ty)?;
-        let shape = shape_of(self.st.types, agg_ty)?;
+        let shape = shape_of(self.st.types, agg_ty).map_err(|e| format!("{e} [variant]"))?;
         let tag = shape.tag();
         let tag_off = tag.offset();
         let tag_size = tag.size();
@@ -1201,11 +1372,12 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                                     rt: X0,
                                     addr: MemAddr::UnsignedOffset { base: X9, offset: 0 },
                                 });
-                                self.st.asm.emit(Inst::Ldr {
-                                    width: Width::W64,
-                                    rt: X1,
-                                    addr: MemAddr::UnsignedOffset { base: X9, offset: 8 },
-                                });
+                                if slot.size > 8 {
+                                    emit_add_imm_u64(&mut self.st.asm, X10, X9, 8, X11);
+                                    emit_load_scalar(&mut self.st.asm, X1, X10, slot.size - 8, false);
+                                } else {
+                                    self.st.asm.mov_imm64(X1, 0);
+                                }
                             }
                             Operand::Constant(_, bits) => {
                                 self.st.asm.mov_imm64(X0, bits);
@@ -1754,11 +1926,10 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                     rt: X0,
                     addr: MemAddr::UnsignedOffset { base: X9, offset: 0 },
                 });
-                self.st.asm.emit(Inst::Str {
-                    width: Width::W64,
-                    rt: X1,
-                    addr: MemAddr::UnsignedOffset { base: X9, offset: 8 },
-                });
+                if dst_slot.size > 8 {
+                    emit_add_imm_u64(&mut self.st.asm, X10, X9, 8, X11);
+                    emit_store_scalar(&mut self.st.asm, X1, X10, dst_slot.size - 8);
+                }
             }
             ReturnMode::Indirect => {
                 let off = sret_buf_off.unwrap();
@@ -1787,6 +1958,71 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 let cty = self.resolve_ty(ty)?;
                 let lay = layout_of(self.st.types, cty)?;
                 let size = lay.size();
+                if size == 16 {
+                    return self.emit_unary_128(dst, uop, cty, a);
+                }
+                let is_float = matches!(self.st.types.view(cty), View::Scalar(Ty::Float(_) | Ty::MaybeNan(_)));
+                if is_float {
+                    let is_f32 = size == 4;
+                    self.load_operand_scalar(X9, a)?;
+                    if is_f32 {
+                        self.st.asm.emit(Inst::FmovFromGpr32 { dd: D0, rn: X9 });
+                    } else {
+                        self.st.asm.emit(Inst::FmovFromGpr { dd: D0, rn: X9 });
+                    }
+                    match uop {
+                        UnaryOp::Neg => {
+                            if is_f32 {
+                                self.st.asm.emit(Inst::Fneg32 { dd: D0, dn: D0 });
+                            } else {
+                                self.st.asm.emit(Inst::Fneg { dd: D0, dn: D0 });
+                            }
+                        }
+                        UnaryOp::Abs(_) => {
+                            if is_f32 {
+                                self.st.asm.emit(Inst::Fabs32 { dd: D0, dn: D0 });
+                            } else {
+                                self.st.asm.emit(Inst::Fabs { dd: D0, dn: D0 });
+                            }
+                        }
+                        UnaryOp::Sqrt(_) => {
+                            if is_f32 {
+                                self.st.asm.emit(Inst::Fsqrt32 { dd: D0, dn: D0 });
+                            } else {
+                                self.st.asm.emit(Inst::Fsqrt { dd: D0, dn: D0 });
+                            }
+                        }
+                        UnaryOp::ToWhole(_, rounding) => {
+                            let rmode = match rounding {
+                                Rounding::TiesEven => 0,
+                                Rounding::TowardPositive => 1,
+                                Rounding::TowardNegative => 2,
+                                Rounding::TowardZero => 3,
+                                Rounding::TiesAway => 4,
+                            };
+                            self.st.asm.emit(Inst::Frint { dd: D0, dn: D0, is_f32, rmode });
+                        }
+                        UnaryOp::IsNan => {
+                            if is_f32 {
+                                self.st.asm.emit(Inst::Fcmp32 { dn: D0, dm: D0 });
+                            } else {
+                                self.st.asm.emit(Inst::Fcmp { dn: D0, dm: D0 });
+                            }
+                            self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X9, cond: Cond::Vs });
+                            return self.store_scalar_to_local(X9, dst);
+                        }
+                        UnaryOp::Canonical => {}
+                        other => {
+                            return Err(format!("error: unsupported float UnaryOp {:?} in baseline AArch64", other));
+                        }
+                    }
+                    if is_f32 {
+                        self.st.asm.emit(Inst::FmovToGpr32 { rd: X9, dn: D0 });
+                    } else {
+                        self.st.asm.emit(Inst::FmovToGpr { rd: X9, dn: D0 });
+                    }
+                    return self.store_scalar_to_local(X9, dst);
+                }
                 let signed = is_signed_scalar(self.st.types, cty);
                 let is_bool = matches!(self.st.types.view(cty), View::Scalar(Ty::Bool));
                 self.load_operand_scalar(X9, a)?;
@@ -1861,6 +2097,30 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                         }
                         emit_normalize_int(&mut self.st.asm, X9, size, signed);
                     }
+                    UnaryOp::Abs(mode) => {
+                        let w = int_width(size);
+                        emit_normalize_int(&mut self.st.asm, X9, size, true);
+                        self.st.asm.emit(Inst::Neg { width: w, rd: X10, rm: X9 });
+                        self.st.asm.emit(Inst::CmpImm { width: w, rn: X9, imm12: 0, shift12: false });
+                        self.st.asm.emit(Inst::Csel { width: w, rd: X9, rn: X9, rm: X10, cond: Cond::Ge });
+                        if matches!(mode, Mode::Saturating) {
+                            let ok = self.st.asm.new_label();
+                            self.st.asm.emit(Inst::CmpImm { width: w, rn: X9, imm12: 0, shift12: false });
+                            self.st.asm.b_cond_label(Cond::Ge, ok);
+                            let max_val: u64 = if size == 8 {
+                                0x7FFF_FFFF_FFFF_FFFFu64
+                            } else if size == 4 {
+                                0x7FFF_FFFFu64
+                            } else if size == 2 {
+                                0x7FFFu64
+                            } else {
+                                0x7Fu64
+                            };
+                            self.st.asm.mov_imm64(X9, max_val);
+                            self.st.asm.bind(ok);
+                        }
+                        emit_normalize_int(&mut self.st.asm, X9, size, signed);
+                    }
                     UnaryOp::SwapBytes => {
                         emit_normalize_int(&mut self.st.asm, X9, size, false);
                         if size == 8 {
@@ -1881,6 +2141,28 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
             Rvalue::Binary(bop, ty, a, b) => {
                 self.emit_binary(dst, bop, ty, a, b)
             }
+            Rvalue::MulAdd(_mode, ty, a, b, c) => {
+                let cty = self.resolve_ty(ty)?;
+                let lay = layout_of(self.st.types, cty)?;
+                let is_f32 = lay.size() == 4;
+                self.load_operand_scalar(X9, a)?;
+                self.load_operand_scalar(X10, b)?;
+                self.load_operand_scalar(X11, c)?;
+                if is_f32 {
+                    self.st.asm.emit(Inst::FmovFromGpr32 { dd: D0, rn: X9 });
+                    self.st.asm.emit(Inst::FmovFromGpr32 { dd: D1, rn: X10 });
+                    self.st.asm.emit(Inst::FmovFromGpr32 { dd: D2, rn: X11 });
+                    self.st.asm.emit(Inst::Fmadd { dd: D0, dn: D0, dm: D1, da: D2, is_f32: true });
+                    self.st.asm.emit(Inst::FmovToGpr32 { rd: X9, dn: D0 });
+                } else {
+                    self.st.asm.emit(Inst::FmovFromGpr { dd: D0, rn: X9 });
+                    self.st.asm.emit(Inst::FmovFromGpr { dd: D1, rn: X10 });
+                    self.st.asm.emit(Inst::FmovFromGpr { dd: D2, rn: X11 });
+                    self.st.asm.emit(Inst::Fmadd { dd: D0, dn: D0, dm: D1, da: D2, is_f32: false });
+                    self.st.asm.emit(Inst::FmovToGpr { rd: X9, dn: D0 });
+                }
+                self.store_scalar_to_local(X9, dst)
+            }
             Rvalue::Cast(from_ty, to_ty, op)
             | Rvalue::TruncatingCast(from_ty, to_ty, op)
             | Rvalue::BitCast(from_ty, to_ty, op) => {
@@ -1896,10 +2178,151 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                     let to_signed = is_signed_scalar(self.st.types, cto);
                     emit_normalize_int(&mut self.st.asm, X9, to_lay.size(), to_signed);
                     self.store_scalar_to_local(X9, dst)
+                } else if from_lay.size() <= 8 && to_lay.size() == 16 {
+                    self.load_operand_scalar(X9, op)?;
+                    emit_normalize_int(&mut self.st.asm, X9, from_lay.size(), from_signed);
+                    if from_signed {
+                        self.st.asm.emit(Inst::AsrImm { width: Width::W64, rd: X10, rn: X9, shift: 63 });
+                    } else {
+                        self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X10, imm16: 0, hw: 0 });
+                    }
+                    self.store_pair_to_local(X9, X10, dst)
+                } else if from_lay.size() == 16 && to_lay.size() <= 8 {
+                    self.load_operand_pair(X9, X10, op)?;
+                    let to_signed = is_signed_scalar(self.st.types, cto);
+                    emit_normalize_int(&mut self.st.asm, X9, to_lay.size(), to_signed);
+                    self.store_scalar_to_local(X9, dst)
                 } else {
                     emit_fp_rel_addr(&mut self.st.asm, X9, dst_slot.fp_offset);
                     self.store_operand_to_addr(X9, op)
                 }
+            }
+            Rvalue::RoundingCast(_mode, from_ty, to_ty, op) => {
+                let cfrom = self.resolve_ty(from_ty)?;
+                let cto = self.resolve_ty(to_ty)?;
+                let from_lay = layout_of(self.st.types, cfrom)?;
+                let to_lay = layout_of(self.st.types, cto)?;
+                let from_view = self.st.types.view(cfrom);
+                let to_view = self.st.types.view(cto);
+                let from_is_float = matches!(from_view, View::Scalar(Ty::Float(_) | Ty::MaybeNan(_)));
+                let to_is_float = matches!(to_view, View::Scalar(Ty::Float(_) | Ty::MaybeNan(_)));
+                let from_signed = is_signed_scalar(self.st.types, cfrom);
+                let to_signed = is_signed_scalar(self.st.types, cto);
+                if from_is_float && to_is_float {
+                    self.load_operand_scalar(X9, op)?;
+                    if from_lay.size() == 4 && to_lay.size() == 8 {
+                        self.st.asm.emit(Inst::FmovFromGpr32 { dd: D0, rn: X9 });
+                        self.st.asm.emit(Inst::FcvtS2D { dd: D0, dn: D0 });
+                        self.st.asm.emit(Inst::FmovToGpr { rd: X9, dn: D0 });
+                    } else if from_lay.size() == 8 && to_lay.size() == 4 {
+                        self.st.asm.emit(Inst::FmovFromGpr { dd: D0, rn: X9 });
+                        self.st.asm.emit(Inst::FcvtD2S { dd: D0, dn: D0 });
+                        self.st.asm.emit(Inst::FmovToGpr32 { rd: X9, dn: D0 });
+                    }
+                    self.store_scalar_to_local(X9, dst)
+                } else if !from_is_float && to_is_float {
+                    self.load_operand_scalar(X9, op)?;
+                    emit_normalize_int(&mut self.st.asm, X9, from_lay.size(), from_signed);
+                    if to_lay.size() == 4 {
+                        if from_signed {
+                            self.st.asm.emit(Inst::Scvtf32 { dd: D0, rn: X9 });
+                        } else {
+                            self.st.asm.emit(Inst::Ucvtf32 { dd: D0, rn: X9 });
+                        }
+                        self.st.asm.emit(Inst::FmovToGpr32 { rd: X9, dn: D0 });
+                    } else {
+                        if from_signed {
+                            self.st.asm.emit(Inst::Scvtf { dd: D0, rn: X9 });
+                        } else {
+                            self.st.asm.emit(Inst::Ucvtf { dd: D0, rn: X9 });
+                        }
+                        self.st.asm.emit(Inst::FmovToGpr { rd: X9, dn: D0 });
+                    }
+                    self.store_scalar_to_local(X9, dst)
+                } else if from_is_float && !to_is_float {
+                    self.load_operand_scalar(X9, op)?;
+                    if from_lay.size() == 4 {
+                        self.st.asm.emit(Inst::FmovFromGpr32 { dd: D0, rn: X9 });
+                        if to_signed {
+                            self.st.asm.emit(Inst::Fcvtzs32 { rd: X9, dn: D0 });
+                        } else {
+                            self.st.asm.emit(Inst::Fcvtzu32 { rd: X9, dn: D0 });
+                        }
+                    } else {
+                        self.st.asm.emit(Inst::FmovFromGpr { dd: D0, rn: X9 });
+                        if to_signed {
+                            self.st.asm.emit(Inst::Fcvtzs { rd: X9, dn: D0 });
+                        } else {
+                            self.st.asm.emit(Inst::Fcvtzu { rd: X9, dn: D0 });
+                        }
+                    }
+                    emit_normalize_int(&mut self.st.asm, X9, to_lay.size(), to_signed);
+                    self.store_scalar_to_local(X9, dst)
+                } else {
+                    self.load_operand_scalar(X9, op)?;
+                    emit_normalize_int(&mut self.st.asm, X9, from_lay.size(), from_signed);
+                    emit_normalize_int(&mut self.st.asm, X9, to_lay.size(), to_signed);
+                    self.store_scalar_to_local(X9, dst)
+                }
+            }
+            Rvalue::SaturatingCast(from_ty, to_ty, op) => {
+                let cfrom = self.resolve_ty(from_ty)?;
+                let cto = self.resolve_ty(to_ty)?;
+                let from_lay = layout_of(self.st.types, cfrom)?;
+                let to_lay = layout_of(self.st.types, cto)?;
+                let from_is_float = matches!(self.st.types.view(cfrom), View::Scalar(Ty::Float(_) | Ty::MaybeNan(_)));
+                let from_signed = is_signed_scalar(self.st.types, cfrom);
+                let to_signed = is_signed_scalar(self.st.types, cto);
+                self.load_operand_scalar(X9, op)?;
+                if from_is_float {
+                    // AArch64 FCVTZS/FCVTZU already saturate to i64/u64 and map NaN -> 0.
+                    if from_lay.size() == 4 {
+                        self.st.asm.emit(Inst::FmovFromGpr32 { dd: D0, rn: X9 });
+                        if to_signed {
+                            self.st.asm.emit(Inst::Fcvtzs32 { rd: X9, dn: D0 });
+                        } else {
+                            self.st.asm.emit(Inst::Fcvtzu32 { rd: X9, dn: D0 });
+                        }
+                    } else {
+                        self.st.asm.emit(Inst::FmovFromGpr { dd: D0, rn: X9 });
+                        if to_signed {
+                            self.st.asm.emit(Inst::Fcvtzs { rd: X9, dn: D0 });
+                        } else {
+                            self.st.asm.emit(Inst::Fcvtzu { rd: X9, dn: D0 });
+                        }
+                    }
+                } else {
+                    emit_normalize_int(&mut self.st.asm, X9, from_lay.size(), from_signed);
+                    if from_signed && !to_signed {
+                        self.st.asm.emit(Inst::CmpImm { width: Width::W64, rn: X9, imm12: 0, shift12: false });
+                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: XZR, rm: X9, cond: Cond::Lt });
+                    }
+                }
+                if to_lay.size() < 8 {
+                    let (min_v, max_v): (u64, u64) = match (to_lay.size(), to_signed) {
+                        (1, false) => (0, 0xFF),
+                        (2, false) => (0, 0xFFFF),
+                        (4, false) => (0, 0xFFFF_FFFF),
+                        (1, true) => (0xFFFF_FFFF_FFFF_FF80, 0x7F),
+                        (2, true) => (0xFFFF_FFFF_FFFF_8000, 0x7FFF),
+                        _ => (0xFFFF_FFFF_8000_0000, 0x7FFF_FFFF),
+                    };
+                    self.st.asm.mov_imm64(X10, max_v);
+                    self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X10 });
+                    let gt = if to_signed { Cond::Gt } else { Cond::Hi };
+                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X10, rm: X9, cond: gt });
+                    if to_signed {
+                        self.st.asm.mov_imm64(X10, min_v);
+                        self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X10 });
+                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X10, rm: X9, cond: Cond::Lt });
+                    }
+                }
+                emit_normalize_int(&mut self.st.asm, X9, to_lay.size(), to_signed);
+                self.store_scalar_to_local(X9, dst)
+            }
+            Rvalue::ChooseBits(_fmt, op) => {
+                self.load_operand_scalar(X9, op)?;
+                self.store_scalar_to_local(X9, dst)
             }
             Rvalue::Construct(ty, variant, fields) => {
                 let cty = self.resolve_ty(ty)?;
@@ -1907,7 +2330,8 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 emit_fp_rel_addr(&mut self.st.asm, X9, dst_slot.fp_offset);
                 emit_zero_inline(&mut self.st.asm, X9, lay.size());
 
-                let shape = shape_of(self.st.types, cty)?;
+                let shape = shape_of(self.st.types, cty)
+                    .map_err(|e| format!("{e} [construct size={} align={}]", lay.size(), lay.align()))?;
                 let tag = shape.tag();
                 let tag_off = tag.offset();
                 let tag_size = tag.size();
@@ -1942,7 +2366,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
             Rvalue::Extract(op, variant, field) => {
                 let agg_ty = self.operand_ty(op)?;
                 let _ = layout_of(self.st.types, agg_ty)?;
-                let shape = shape_of(self.st.types, agg_ty)?;
+                let shape = shape_of(self.st.types, agg_ty).map_err(|e| format!("{e} [extract]"))?;
                 let Some((off, field_ty)) = shape.field(variant, field as u64) else {
                     return Err(String::from("error: invalid Extract field"));
                 };
@@ -2085,6 +2509,672 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
         Err(format!("error: ConstValue term {term_idx} not found"))
     }
 
+    fn emit_unary_128(
+        &mut self,
+        dst: Local,
+        uop: UnaryOp,
+        cty: Concrete,
+        a: Operand,
+    ) -> Result<(), String> {
+        let _signed = is_signed_scalar(self.st.types, cty);
+        self.load_operand_pair(X9, X10, a)?;
+        match uop {
+            UnaryOp::Neg => {
+                self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X9, rn: XZR, rm: X9, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X11, cond: Cond::Cc });
+                self.st.asm.emit(Inst::SubReg { width: Width::W64, rd: X10, rn: XZR, rm: X10, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::SubReg { width: Width::W64, rd: X10, rn: X10, rm: X11, shift: Shift::Lsl, amount: 0 });
+                self.store_pair_to_local(X9, X10, dst)
+            }
+            UnaryOp::Not => {
+                self.st.asm.emit(Inst::Mvn { width: Width::W64, rd: X9, rm: X9 });
+                self.st.asm.emit(Inst::Mvn { width: Width::W64, rd: X10, rm: X10 });
+                self.store_pair_to_local(X9, X10, dst)
+            }
+            UnaryOp::Abs(mode) => {
+                let non_neg = self.st.asm.new_label();
+                self.st.asm.emit(Inst::CmpImm { width: Width::W64, rn: X10, imm12: 0, shift12: false });
+                self.st.asm.b_cond_label(Cond::Ge, non_neg);
+                self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X9, rn: XZR, rm: X9, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X11, cond: Cond::Cc });
+                self.st.asm.emit(Inst::SubReg { width: Width::W64, rd: X10, rn: XZR, rm: X10, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::SubReg { width: Width::W64, rd: X10, rn: X10, rm: X11, shift: Shift::Lsl, amount: 0 });
+                if matches!(mode, Mode::Saturating) {
+                    self.st.asm.emit(Inst::CmpImm { width: Width::W64, rn: X10, imm12: 0, shift12: false });
+                    self.st.asm.b_cond_label(Cond::Ge, non_neg);
+                    self.st.asm.mov_imm64(X9, 0xFFFF_FFFF_FFFF_FFFFu64);
+                    self.st.asm.mov_imm64(X10, 0x7FFF_FFFF_FFFF_FFFFu64);
+                }
+                self.st.asm.bind(non_neg);
+                self.store_pair_to_local(X9, X10, dst)
+            }
+            UnaryOp::SwapBytes => {
+                self.st.asm.emit(Inst::Rev { width: Width::W64, rd: X11, rn: X9 });
+                self.st.asm.emit(Inst::Rev { width: Width::W64, rd: X9, rn: X10 });
+                self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X10, rm: X11 });
+                self.store_pair_to_local(X9, X10, dst)
+            }
+            UnaryOp::ReverseBits => {
+                self.st.asm.emit(Inst::Rbit { width: Width::W64, rd: X11, rn: X9 });
+                self.st.asm.emit(Inst::Rbit { width: Width::W64, rd: X9, rn: X10 });
+                self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X10, rm: X11 });
+                self.store_pair_to_local(X9, X10, dst)
+            }
+            UnaryOp::LeadingZeros => {
+                self.st.asm.emit(Inst::Clz { width: Width::W64, rd: X11, rn: X10 });
+                self.st.asm.emit(Inst::Clz { width: Width::W64, rd: X12, rn: X9 });
+                self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X10, rm: XZR });
+                self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X12, rn: X12, rm: XZR, cond: Cond::Eq });
+                self.st.asm.emit(Inst::AddReg { width: Width::W64, rd: X9, rn: X11, rm: X12, shift: Shift::Lsl, amount: 0 });
+                self.store_scalar_to_local(X9, dst)
+            }
+            UnaryOp::TrailingZeros => {
+                self.st.asm.emit(Inst::Rbit { width: Width::W64, rd: X11, rn: X9 });
+                self.st.asm.emit(Inst::Clz { width: Width::W64, rd: X11, rn: X11 });
+                self.st.asm.emit(Inst::Rbit { width: Width::W64, rd: X12, rn: X10 });
+                self.st.asm.emit(Inst::Clz { width: Width::W64, rd: X12, rn: X12 });
+                self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: XZR });
+                self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X12, rn: X12, rm: XZR, cond: Cond::Eq });
+                self.st.asm.emit(Inst::AddReg { width: Width::W64, rd: X9, rn: X11, rm: X12, shift: Shift::Lsl, amount: 0 });
+                self.store_scalar_to_local(X9, dst)
+            }
+            UnaryOp::CountOnes => {
+                let lp1 = self.st.asm.new_label();
+                let d1 = self.st.asm.new_label();
+                let lp2 = self.st.asm.new_label();
+                let d2 = self.st.asm.new_label();
+                self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X11, imm16: 0, hw: 0 });
+                self.st.asm.bind(lp1);
+                self.st.asm.cbz_label(Width::W64, X9, d1);
+                self.st.asm.emit(Inst::SubImm { width: Width::W64, rd: X12, rn: X9, imm12: 1, shift12: false });
+                self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X9, rn: X9, rm: X12, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::AddImm { width: Width::W64, rd: X11, rn: X11, imm12: 1, shift12: false });
+                self.st.asm.b_label(lp1);
+                self.st.asm.bind(d1);
+                self.st.asm.bind(lp2);
+                self.st.asm.cbz_label(Width::W64, X10, d2);
+                self.st.asm.emit(Inst::SubImm { width: Width::W64, rd: X12, rn: X10, imm12: 1, shift12: false });
+                self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X10, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::AddImm { width: Width::W64, rd: X11, rn: X11, imm12: 1, shift12: false });
+                self.st.asm.b_label(lp2);
+                self.st.asm.bind(d2);
+                self.store_scalar_to_local(X11, dst)
+            }
+            other => Err(format!("error: unsupported 128-bit UnaryOp {:?} in baseline AArch64", other)),
+        }
+    }
+
+    fn emit_wide_128(
+        &mut self,
+        wop: WideOp,
+        dst_fp_offset: u64,
+        off0: u64,
+        off1: u64,
+        lay1_size: u64,
+        signed: bool,
+        ops: &[Operand],
+    ) -> Result<(), String> {
+        // Load a -> (X9, X10), b -> (X11, X12).
+        self.load_operand_pair(X9, X10, ops[0])?;
+        self.load_operand_pair(X11, X12, ops[1])?;
+        match wop {
+            WideOp::OverflowingAdd => {
+                if ops.len() >= 3 {
+                    self.load_operand_scalar(X13, ops[2])?;
+                    self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X14, imm16: 1, hw: 0 });
+                    self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X13, rn: X13, rm: X14, shift: Shift::Lsl, amount: 0 });
+                } else {
+                    self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X13, imm16: 0, hw: 0 });
+                }
+                self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X0, rm: X10 }); // save a_hi
+                self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X1, rm: X12 }); // save b_hi
+                // lo = a_lo + b_lo + carry_in
+                self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X14, rn: X9, rm: X11, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X15, cond: Cond::Cs });
+                self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X14, rn: X14, rm: X13, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X13, cond: Cond::Cs });
+                self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd: X13, rn: X13, rm: X15, shift: Shift::Lsl, amount: 0 });
+                // hi = a_hi + b_hi + c_lo
+                self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X15, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X2, cond: Cond::Cs });
+                self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X15, rn: X15, rm: X13, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X3, cond: Cond::Cs });
+                if signed {
+                    self.st.asm.emit(Inst::EorReg { width: Width::W64, rd: X2, rn: X0, rm: X15, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::EorReg { width: Width::W64, rd: X3, rn: X1, rm: X15, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X2, rn: X2, rm: X3, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::LsrImm { width: Width::W64, rd: X12, rn: X2, shift: 63 });
+                } else {
+                    self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd: X12, rn: X2, rm: X3, shift: Shift::Lsl, amount: 0 });
+                }
+                emit_fp_rel_addr(&mut self.st.asm, X9, dst_fp_offset);
+                emit_add_imm_u64(&mut self.st.asm, X10, X9, off0, X13);
+                self.st.asm.emit(Inst::Str { width: Width::W64, rt: X14, addr: MemAddr::UnsignedOffset { base: X10, offset: 0 } });
+                self.st.asm.emit(Inst::Str { width: Width::W64, rt: X15, addr: MemAddr::UnsignedOffset { base: X10, offset: 8 } });
+                emit_add_imm_u64(&mut self.st.asm, X10, X9, off1, X13);
+                emit_store_scalar(&mut self.st.asm, X12, X10, lay1_size);
+                Ok(())
+            }
+            WideOp::OverflowingSub => {
+                if ops.len() >= 3 {
+                    self.load_operand_scalar(X13, ops[2])?;
+                    self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X14, imm16: 1, hw: 0 });
+                    self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X13, rn: X13, rm: X14, shift: Shift::Lsl, amount: 0 });
+                } else {
+                    self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X13, imm16: 0, hw: 0 });
+                }
+                self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X0, rm: X10 }); // save a_hi
+                self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X1, rm: X12 }); // save b_hi
+                // lo = a_lo - b_lo - borrow_in
+                self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X14, rn: X9, rm: X11, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X15, cond: Cond::Cc });
+                self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X14, rn: X14, rm: X13, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X13, cond: Cond::Cc });
+                self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd: X13, rn: X13, rm: X15, shift: Shift::Lsl, amount: 0 });
+                // hi = a_hi - b_hi - b_lo
+                self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X15, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X2, cond: Cond::Cc });
+                self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X15, rn: X15, rm: X13, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X3, cond: Cond::Cc });
+                if signed {
+                    self.st.asm.emit(Inst::EorReg { width: Width::W64, rd: X2, rn: X0, rm: X1, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::EorReg { width: Width::W64, rd: X3, rn: X0, rm: X15, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X2, rn: X2, rm: X3, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::LsrImm { width: Width::W64, rd: X12, rn: X2, shift: 63 });
+                } else {
+                    self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd: X12, rn: X2, rm: X3, shift: Shift::Lsl, amount: 0 });
+                }
+                emit_fp_rel_addr(&mut self.st.asm, X9, dst_fp_offset);
+                emit_add_imm_u64(&mut self.st.asm, X10, X9, off0, X13);
+                self.st.asm.emit(Inst::Str { width: Width::W64, rt: X14, addr: MemAddr::UnsignedOffset { base: X10, offset: 0 } });
+                self.st.asm.emit(Inst::Str { width: Width::W64, rt: X15, addr: MemAddr::UnsignedOffset { base: X10, offset: 8 } });
+                emit_add_imm_u64(&mut self.st.asm, X10, X9, off1, X13);
+                emit_store_scalar(&mut self.st.asm, X12, X10, lay1_size);
+                Ok(())
+            }
+            WideOp::OverflowingMul | WideOp::WideningMul => {
+                // Full unsigned 128x128 -> 256-bit product in (X0=r0, X1=r1, X2=r2, X3=r3).
+                // Inputs: a=(X9,X10), b=(X11,X12).
+                self.st.asm.emit(Inst::Mul { width: Width::W64, rd: X0, rn: X9, rm: X11 }); // p00_lo = r0
+                self.st.asm.emit(Inst::Umulh { rd: X1, rn: X9, rm: X11 }); // p00_hi
+                self.st.asm.emit(Inst::Mul { width: Width::W64, rd: X4, rn: X9, rm: X12 }); // p01_lo
+                self.st.asm.emit(Inst::Umulh { rd: X5, rn: X9, rm: X12 }); // p01_hi
+                self.st.asm.emit(Inst::Mul { width: Width::W64, rd: X6, rn: X10, rm: X11 }); // p10_lo
+                self.st.asm.emit(Inst::Umulh { rd: X7, rn: X10, rm: X11 }); // p10_hi
+                self.st.asm.emit(Inst::Mul { width: Width::W64, rd: X2, rn: X10, rm: X12 }); // p11_lo
+                self.st.asm.emit(Inst::Umulh { rd: X3, rn: X10, rm: X12 }); // p11_hi
+                // r1 = p00_hi + p01_lo + p10_lo, carry -> X13
+                self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X1, rn: X1, rm: X4, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X13, cond: Cond::Cs });
+                self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X1, rn: X1, rm: X6, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X14, cond: Cond::Cs });
+                self.st.asm.emit(Inst::AddReg { width: Width::W64, rd: X13, rn: X13, rm: X14, shift: Shift::Lsl, amount: 0 });
+                // r2 = p11_lo + p01_hi + p10_hi + X13, carry -> X14
+                self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X2, rn: X2, rm: X5, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X14, cond: Cond::Cs });
+                self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X2, rn: X2, rm: X7, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X15, cond: Cond::Cs });
+                self.st.asm.emit(Inst::AddReg { width: Width::W64, rd: X14, rn: X14, rm: X15, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X2, rn: X2, rm: X13, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X15, cond: Cond::Cs });
+                self.st.asm.emit(Inst::AddReg { width: Width::W64, rd: X14, rn: X14, rm: X15, shift: Shift::Lsl, amount: 0 });
+                // r3 = p11_hi + X14
+                self.st.asm.emit(Inst::AddReg { width: Width::W64, rd: X3, rn: X3, rm: X14, shift: Shift::Lsl, amount: 0 });
+                // Signed two's complement correction: if a < 0, hi -= b; if b < 0, hi -= a.
+                if signed {
+                    let a_pos = self.st.asm.new_label();
+                    let b_pos = self.st.asm.new_label();
+                    self.st.asm.emit(Inst::CmpImm { width: Width::W64, rn: X10, imm12: 0, shift12: false });
+                    self.st.asm.b_cond_label(Cond::Ge, a_pos);
+                    self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X2, rn: X2, rm: X11, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X13, cond: Cond::Cc });
+                    self.st.asm.emit(Inst::SubReg { width: Width::W64, rd: X3, rn: X3, rm: X12, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::SubReg { width: Width::W64, rd: X3, rn: X3, rm: X13, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.bind(a_pos);
+                    self.st.asm.emit(Inst::CmpImm { width: Width::W64, rn: X12, imm12: 0, shift12: false });
+                    self.st.asm.b_cond_label(Cond::Ge, b_pos);
+                    self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X2, rn: X2, rm: X9, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X13, cond: Cond::Cc });
+                    self.st.asm.emit(Inst::SubReg { width: Width::W64, rd: X3, rn: X3, rm: X10, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::SubReg { width: Width::W64, rd: X3, rn: X3, rm: X13, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.bind(b_pos);
+                }
+                if matches!(wop, WideOp::WideningMul) && ops.len() >= 4 {
+                    let mut ai = 2;
+                    while ai < 4 {
+                        self.load_operand_pair(X9, X10, ops[ai])?;
+                        if signed {
+                            self.st.asm.emit(Inst::AsrImm { width: Width::W64, rd: X11, rn: X10, shift: 63 });
+                        } else {
+                            self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X11, imm16: 0, hw: 0 });
+                        }
+                        self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X0, rn: X0, rm: X9, shift: Shift::Lsl, amount: 0 });
+                        self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X13, cond: Cond::Cs });
+                        self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X1, rn: X1, rm: X10, shift: Shift::Lsl, amount: 0 });
+                        self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X14, cond: Cond::Cs });
+                        self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X1, rn: X1, rm: X13, shift: Shift::Lsl, amount: 0 });
+                        self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X13, cond: Cond::Cs });
+                        self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd: X13, rn: X13, rm: X14, shift: Shift::Lsl, amount: 0 });
+                        self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X2, rn: X2, rm: X11, shift: Shift::Lsl, amount: 0 });
+                        self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X14, cond: Cond::Cs });
+                        self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X2, rn: X2, rm: X13, shift: Shift::Lsl, amount: 0 });
+                        self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X13, cond: Cond::Cs });
+                        self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd: X13, rn: X13, rm: X14, shift: Shift::Lsl, amount: 0 });
+                        self.st.asm.emit(Inst::AddReg { width: Width::W64, rd: X3, rn: X3, rm: X11, shift: Shift::Lsl, amount: 0 });
+                        self.st.asm.emit(Inst::AddReg { width: Width::W64, rd: X3, rn: X3, rm: X13, shift: Shift::Lsl, amount: 0 });
+                        ai += 1;
+                    }
+                }
+                emit_fp_rel_addr(&mut self.st.asm, X9, dst_fp_offset);
+                emit_add_imm_u64(&mut self.st.asm, X10, X9, off0, X13);
+                self.st.asm.emit(Inst::Str { width: Width::W64, rt: X0, addr: MemAddr::UnsignedOffset { base: X10, offset: 0 } });
+                self.st.asm.emit(Inst::Str { width: Width::W64, rt: X1, addr: MemAddr::UnsignedOffset { base: X10, offset: 8 } });
+                emit_add_imm_u64(&mut self.st.asm, X10, X9, off1, X13);
+                if matches!(wop, WideOp::WideningMul) {
+                    self.st.asm.emit(Inst::Str { width: Width::W64, rt: X2, addr: MemAddr::UnsignedOffset { base: X10, offset: 0 } });
+                    self.st.asm.emit(Inst::Str { width: Width::W64, rt: X3, addr: MemAddr::UnsignedOffset { base: X10, offset: 8 } });
+                } else {
+                    if signed {
+                        self.st.asm.emit(Inst::AsrImm { width: Width::W64, rd: X11, rn: X1, shift: 63 });
+                        self.st.asm.emit(Inst::EorReg { width: Width::W64, rd: X12, rn: X2, rm: X11, shift: Shift::Lsl, amount: 0 });
+                        self.st.asm.emit(Inst::EorReg { width: Width::W64, rd: X13, rn: X3, rm: X11, shift: Shift::Lsl, amount: 0 });
+                        self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd: X12, rn: X12, rm: X13, shift: Shift::Lsl, amount: 0 });
+                    } else {
+                        self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd: X12, rn: X2, rm: X3, shift: Shift::Lsl, amount: 0 });
+                    }
+                    self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X12, rm: XZR });
+                    self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X12, cond: Cond::Ne });
+                    emit_store_scalar(&mut self.st.asm, X12, X10, lay1_size);
+                }
+                Ok(())
+            }
+            _ => Err(format!("error: unsupported 128-bit WideOp: {wop:?}")),
+        }
+    }
+
+    fn emit_divmod_128(&mut self, signed: bool, want_rem: bool) {
+        // Inputs: (X9, X10) = dividend (lo, hi), (X11, X12) = divisor (lo, hi).
+        // Outputs: (X9, X10) = quotient or remainder.
+        self.st.asm.emit(Inst::Stp { width: Width::W64, rt1: X19, rt2: X20, base: SP, offset: -16, mode: PairMode::PreIndex });
+        self.st.asm.emit(Inst::Stp { width: Width::W64, rt1: X21, rt2: X22, base: SP, offset: -16, mode: PairMode::PreIndex });
+        self.st.asm.emit(Inst::Stp { width: Width::W64, rt1: X23, rt2: X24, base: SP, offset: -16, mode: PairMode::PreIndex });
+
+        // X19:X20 = quot (starts as |a|), X21:X22 = rem (starts 0), X23:X24 = |b|.
+        self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X19, rm: X9 });
+        self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X20, rm: X10 });
+        self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X23, rm: X11 });
+        self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X24, rm: X12 });
+        self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X21, imm16: 0, hw: 0 });
+        self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X22, imm16: 0, hw: 0 });
+
+        // Track output sign in X15 (bit 0 = negate result).
+        self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X15, imm16: 0, hw: 0 });
+        if signed {
+            self.st.asm.emit(Inst::LsrImm { width: Width::W64, rd: X13, rn: X20, shift: 63 });
+            self.st.asm.emit(Inst::LsrImm { width: Width::W64, rd: X14, rn: X24, shift: 63 });
+            if want_rem {
+                self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X15, rm: X13 });
+            } else {
+                self.st.asm.emit(Inst::EorReg { width: Width::W64, rd: X15, rn: X13, rm: X14, shift: Shift::Lsl, amount: 0 });
+            }
+            // If X20 < 0, negate X19:X20.
+            let a_pos = self.st.asm.new_label();
+            self.st.asm.cbz_label(Width::W64, X13, a_pos);
+            self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X19, rn: XZR, rm: X19, shift: Shift::Lsl, amount: 0 });
+            self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X11, cond: Cond::Cc });
+            self.st.asm.emit(Inst::SubReg { width: Width::W64, rd: X20, rn: XZR, rm: X20, shift: Shift::Lsl, amount: 0 });
+            self.st.asm.emit(Inst::SubReg { width: Width::W64, rd: X20, rn: X20, rm: X11, shift: Shift::Lsl, amount: 0 });
+            self.st.asm.bind(a_pos);
+            // If X24 < 0, negate X23:X24.
+            let b_pos = self.st.asm.new_label();
+            self.st.asm.cbz_label(Width::W64, X14, b_pos);
+            self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X23, rn: XZR, rm: X23, shift: Shift::Lsl, amount: 0 });
+            self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X11, cond: Cond::Cc });
+            self.st.asm.emit(Inst::SubReg { width: Width::W64, rd: X24, rn: XZR, rm: X24, shift: Shift::Lsl, amount: 0 });
+            self.st.asm.emit(Inst::SubReg { width: Width::W64, rd: X24, rn: X24, rm: X11, shift: Shift::Lsl, amount: 0 });
+            self.st.asm.bind(b_pos);
+        }
+
+        // 128 iterations: counter in X16.
+        self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X16, imm16: 128, hw: 0 });
+        let lp = self.st.asm.label_here();
+        // Shift rem:quot left by 1.
+        self.st.asm.emit(Inst::LsrImm { width: Width::W64, rd: X9, rn: X21, shift: 63 });
+        self.st.asm.emit(Inst::LslImm { width: Width::W64, rd: X22, rn: X22, shift: 1 });
+        self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd: X22, rn: X22, rm: X9, shift: Shift::Lsl, amount: 0 });
+
+        self.st.asm.emit(Inst::LsrImm { width: Width::W64, rd: X9, rn: X20, shift: 63 });
+        self.st.asm.emit(Inst::LslImm { width: Width::W64, rd: X21, rn: X21, shift: 1 });
+        self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd: X21, rn: X21, rm: X9, shift: Shift::Lsl, amount: 0 });
+
+        self.st.asm.emit(Inst::LsrImm { width: Width::W64, rd: X9, rn: X19, shift: 63 });
+        self.st.asm.emit(Inst::LslImm { width: Width::W64, rd: X20, rn: X20, shift: 1 });
+        self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd: X20, rn: X20, rm: X9, shift: Shift::Lsl, amount: 0 });
+
+        self.st.asm.emit(Inst::LslImm { width: Width::W64, rd: X19, rn: X19, shift: 1 });
+
+        // Try rem - divisor -> X9:X10 (carry = no borrow).
+        self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X9, rn: X21, rm: X23, shift: Shift::Lsl, amount: 0 });
+        self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X11, cond: Cond::Cc }); // borrow
+        self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X10, rn: X22, rm: X24, shift: Shift::Lsl, amount: 0 });
+        let skip = self.st.asm.new_label();
+        self.st.asm.b_cond_label(Cond::Cc, skip);
+        self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X10, rn: X10, rm: X11, shift: Shift::Lsl, amount: 0 });
+        self.st.asm.b_cond_label(Cond::Cc, skip);
+        // rem >= divisor: commit subtraction and set bit 0 of quot.
+        self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X21, rm: X9 });
+        self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X22, rm: X10 });
+        self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X11, imm16: 1, hw: 0 });
+        self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd: X19, rn: X19, rm: X11, shift: Shift::Lsl, amount: 0 });
+        self.st.asm.bind(skip);
+
+        self.st.asm.emit(Inst::SubsImm { width: Width::W64, rd: X16, rn: X16, imm12: 1, shift12: false });
+        self.st.asm.b_cond_label(Cond::Ne, lp);
+
+        if want_rem {
+            self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X9, rm: X21 });
+            self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X10, rm: X22 });
+        } else {
+            self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X9, rm: X19 });
+            self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X10, rm: X20 });
+        }
+
+        if signed {
+            let done_sign = self.st.asm.new_label();
+            self.st.asm.cbz_label(Width::W64, X15, done_sign);
+            self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X9, rn: XZR, rm: X9, shift: Shift::Lsl, amount: 0 });
+            self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X11, cond: Cond::Cc });
+            self.st.asm.emit(Inst::SubReg { width: Width::W64, rd: X10, rn: XZR, rm: X10, shift: Shift::Lsl, amount: 0 });
+            self.st.asm.emit(Inst::SubReg { width: Width::W64, rd: X10, rn: X10, rm: X11, shift: Shift::Lsl, amount: 0 });
+            self.st.asm.bind(done_sign);
+        }
+
+        self.st.asm.emit(Inst::Ldp { width: Width::W64, rt1: X23, rt2: X24, base: SP, offset: 16, mode: PairMode::PostIndex });
+        self.st.asm.emit(Inst::Ldp { width: Width::W64, rt1: X21, rt2: X22, base: SP, offset: 16, mode: PairMode::PostIndex });
+        self.st.asm.emit(Inst::Ldp { width: Width::W64, rt1: X19, rt2: X20, base: SP, offset: 16, mode: PairMode::PostIndex });
+    }
+
+    fn emit_binary_128(
+        &mut self,
+        dst: Local,
+        bop: BinaryOp,
+        signed: bool,
+        a: Operand,
+        b: Operand,
+    ) -> Result<(), String> {
+        self.load_operand_pair(X9, X10, a)?;
+        self.load_operand_pair(X11, X12, b)?;
+        match bop {
+            BinaryOp::Add(mode) => {
+                if matches!(mode, Mode::Saturating) && !signed {
+                    self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X9, rn: X9, rm: X11, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X13, cond: Cond::Cs });
+                    self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X10, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X14, cond: Cond::Cs });
+                    self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X10, rn: X10, rm: X13, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X15, cond: Cond::Cs });
+                    self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd: X14, rn: X14, rm: X15, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.mov_imm64(X13, 0xFFFF_FFFF_FFFF_FFFFu64);
+                    self.st.asm.emit(Inst::CmpImm { width: Width::W64, rn: X14, imm12: 0, shift12: false });
+                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X13, rm: X9, cond: Cond::Ne });
+                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X10, rn: X13, rm: X10, cond: Cond::Ne });
+                } else if matches!(mode, Mode::Saturating) && signed {
+                    self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X13, rm: X10 });
+                    self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X15, rm: X12 });
+                    self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X9, rn: X9, rm: X11, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X14, cond: Cond::Cs });
+                    self.st.asm.emit(Inst::AddReg { width: Width::W64, rd: X10, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::AddReg { width: Width::W64, rd: X10, rn: X10, rm: X14, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::EorReg { width: Width::W64, rd: X14, rn: X13, rm: X10, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::EorReg { width: Width::W64, rd: X15, rn: X15, rm: X10, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X14, rn: X14, rm: X15, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::CmpImm { width: Width::W64, rn: X13, imm12: 0, shift12: false });
+                    self.st.asm.mov_imm64(X11, 0xFFFF_FFFF_FFFF_FFFFu64);
+                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X11, rn: X11, rm: XZR, cond: Cond::Ge });
+                    self.st.asm.mov_imm64(X12, 0x7FFF_FFFF_FFFF_FFFFu64);
+                    self.st.asm.mov_imm64(X13, 0x8000_0000_0000_0000u64);
+                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X12, rn: X12, rm: X13, cond: Cond::Ge });
+                    self.st.asm.emit(Inst::CmpImm { width: Width::W64, rn: X14, imm12: 0, shift12: false });
+                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X11, rm: X9, cond: Cond::Lt });
+                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X10, rn: X12, rm: X10, cond: Cond::Lt });
+                } else {
+                    self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X9, rn: X9, rm: X11, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X13, cond: Cond::Cs });
+                    self.st.asm.emit(Inst::AddReg { width: Width::W64, rd: X10, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::AddReg { width: Width::W64, rd: X10, rn: X10, rm: X13, shift: Shift::Lsl, amount: 0 });
+                }
+                self.store_pair_to_local(X9, X10, dst)
+            }
+            BinaryOp::Sub(mode) => {
+                if matches!(mode, Mode::Saturating) && !signed {
+                    self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X9, rn: X9, rm: X11, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X13, cond: Cond::Cc });
+                    self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X10, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X14, cond: Cond::Cc });
+                    self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X10, rn: X10, rm: X13, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X15, cond: Cond::Cc });
+                    self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd: X14, rn: X14, rm: X15, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::CmpImm { width: Width::W64, rn: X14, imm12: 0, shift12: false });
+                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: XZR, rm: X9, cond: Cond::Ne });
+                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X10, rn: XZR, rm: X10, cond: Cond::Ne });
+                } else if matches!(mode, Mode::Saturating) && signed {
+                    self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X13, rm: X10 });
+                    self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X15, rm: X12 });
+                    self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X9, rn: X9, rm: X11, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X14, cond: Cond::Cc });
+                    self.st.asm.emit(Inst::SubReg { width: Width::W64, rd: X10, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::SubReg { width: Width::W64, rd: X10, rn: X10, rm: X14, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::EorReg { width: Width::W64, rd: X14, rn: X13, rm: X15, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::EorReg { width: Width::W64, rd: X15, rn: X13, rm: X10, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X14, rn: X14, rm: X15, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::CmpImm { width: Width::W64, rn: X13, imm12: 0, shift12: false });
+                    self.st.asm.mov_imm64(X11, 0xFFFF_FFFF_FFFF_FFFFu64);
+                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X11, rn: X11, rm: XZR, cond: Cond::Ge });
+                    self.st.asm.mov_imm64(X12, 0x7FFF_FFFF_FFFF_FFFFu64);
+                    self.st.asm.mov_imm64(X13, 0x8000_0000_0000_0000u64);
+                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X12, rn: X12, rm: X13, cond: Cond::Ge });
+                    self.st.asm.emit(Inst::CmpImm { width: Width::W64, rn: X14, imm12: 0, shift12: false });
+                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X11, rm: X9, cond: Cond::Lt });
+                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X10, rn: X12, rm: X10, cond: Cond::Lt });
+                } else {
+                    self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X9, rn: X9, rm: X11, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X13, cond: Cond::Cc });
+                    self.st.asm.emit(Inst::SubReg { width: Width::W64, rd: X10, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::SubReg { width: Width::W64, rd: X10, rn: X10, rm: X13, shift: Shift::Lsl, amount: 0 });
+                }
+                self.store_pair_to_local(X9, X10, dst)
+            }
+            BinaryOp::Mul(_) => {
+                self.st.asm.emit(Inst::Mul { width: Width::W64, rd: X13, rn: X9, rm: X11 });
+                self.st.asm.emit(Inst::Umulh { rd: X14, rn: X9, rm: X11 });
+                self.st.asm.emit(Inst::Madd { width: Width::W64, rd: X14, rn: X9, rm: X12, ra: X14 });
+                self.st.asm.emit(Inst::Madd { width: Width::W64, rd: X14, rn: X10, rm: X11, ra: X14 });
+                self.store_pair_to_local(X13, X14, dst)
+            }
+            BinaryOp::Div(_) => {
+                self.emit_divmod_128(signed, false);
+                self.store_pair_to_local(X9, X10, dst)
+            }
+            BinaryOp::Rem(_) => {
+                self.emit_divmod_128(signed, true);
+                self.store_pair_to_local(X9, X10, dst)
+            }
+            BinaryOp::BitAnd => {
+                self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X9, rn: X9, rm: X11, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X10, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0 });
+                self.store_pair_to_local(X9, X10, dst)
+            }
+            BinaryOp::BitOr => {
+                self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd: X9, rn: X9, rm: X11, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd: X10, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0 });
+                self.store_pair_to_local(X9, X10, dst)
+            }
+            BinaryOp::BitXor => {
+                self.st.asm.emit(Inst::EorReg { width: Width::W64, rd: X9, rn: X9, rm: X11, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::EorReg { width: Width::W64, rd: X10, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0 });
+                self.store_pair_to_local(X9, X10, dst)
+            }
+            BinaryOp::BitNand => {
+                self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X9, rn: X9, rm: X11, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::Mvn { width: Width::W64, rd: X9, rm: X9 });
+                self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X10, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::Mvn { width: Width::W64, rd: X10, rm: X10 });
+                self.store_pair_to_local(X9, X10, dst)
+            }
+            BinaryOp::Shl(_) => {
+                // Shift count in X11 masked to 127.
+                self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X13, imm16: 127, hw: 0 });
+                self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X11, rn: X11, rm: X13, shift: Shift::Lsl, amount: 0 });
+                let ge64 = self.st.asm.new_label();
+                let done = self.st.asm.new_label();
+                self.st.asm.emit(Inst::CmpImm { width: Width::W64, rn: X11, imm12: 64, shift12: false });
+                self.st.asm.b_cond_label(Cond::Cs, ge64);
+                // 0 <= s < 64
+                self.st.asm.emit(Inst::LslReg { width: Width::W64, rd: X14, rn: X10, rm: X11 });
+                self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X13, imm16: 64, hw: 0 });
+                self.st.asm.emit(Inst::SubReg { width: Width::W64, rd: X13, rn: X13, rm: X11, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::LsrReg { width: Width::W64, rd: X15, rn: X9, rm: X13 });
+                self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X11, rm: XZR });
+                self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X15, rn: X15, rm: XZR, cond: Cond::Ne });
+                self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd: X10, rn: X14, rm: X15, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::LslReg { width: Width::W64, rd: X9, rn: X9, rm: X11 });
+                self.st.asm.b_label(done);
+                self.st.asm.bind(ge64);
+                self.st.asm.emit(Inst::SubImm { width: Width::W64, rd: X11, rn: X11, imm12: 64, shift12: false });
+                self.st.asm.emit(Inst::LslReg { width: Width::W64, rd: X10, rn: X9, rm: X11 });
+                self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X9, imm16: 0, hw: 0 });
+                self.st.asm.bind(done);
+                self.store_pair_to_local(X9, X10, dst)
+            }
+            BinaryOp::Shr(_) => {
+                // Shift count in X11 masked to 127.
+                self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X13, imm16: 127, hw: 0 });
+                self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X11, rn: X11, rm: X13, shift: Shift::Lsl, amount: 0 });
+                let ge64 = self.st.asm.new_label();
+                let done = self.st.asm.new_label();
+                self.st.asm.emit(Inst::CmpImm { width: Width::W64, rn: X11, imm12: 64, shift12: false });
+                self.st.asm.b_cond_label(Cond::Cs, ge64);
+                // 0 <= s < 64
+                self.st.asm.emit(Inst::LsrReg { width: Width::W64, rd: X14, rn: X9, rm: X11 });
+                self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X13, imm16: 64, hw: 0 });
+                self.st.asm.emit(Inst::SubReg { width: Width::W64, rd: X13, rn: X13, rm: X11, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::LslReg { width: Width::W64, rd: X15, rn: X10, rm: X13 });
+                self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X11, rm: XZR });
+                self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X15, rn: X15, rm: XZR, cond: Cond::Ne });
+                self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd: X9, rn: X14, rm: X15, shift: Shift::Lsl, amount: 0 });
+                if signed {
+                    self.st.asm.emit(Inst::AsrReg { width: Width::W64, rd: X10, rn: X10, rm: X11 });
+                } else {
+                    self.st.asm.emit(Inst::LsrReg { width: Width::W64, rd: X10, rn: X10, rm: X11 });
+                }
+                self.st.asm.b_label(done);
+                self.st.asm.bind(ge64);
+                self.st.asm.emit(Inst::SubImm { width: Width::W64, rd: X11, rn: X11, imm12: 64, shift12: false });
+                if signed {
+                    self.st.asm.emit(Inst::AsrReg { width: Width::W64, rd: X9, rn: X10, rm: X11 });
+                    self.st.asm.emit(Inst::AsrImm { width: Width::W64, rd: X10, rn: X10, shift: 63 });
+                } else {
+                    self.st.asm.emit(Inst::LsrReg { width: Width::W64, rd: X9, rn: X10, rm: X11 });
+                    self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X10, imm16: 0, hw: 0 });
+                }
+                self.st.asm.bind(done);
+                self.store_pair_to_local(X9, X10, dst)
+            }
+            BinaryOp::Eq => {
+                self.st.asm.emit(Inst::EorReg { width: Width::W64, rd: X13, rn: X9, rm: X11, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::EorReg { width: Width::W64, rd: X14, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd: X13, rn: X13, rm: X14, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X13, rm: XZR });
+                self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X9, cond: Cond::Eq });
+                self.store_scalar_to_local(X9, dst)
+            }
+            BinaryOp::Ne => {
+                self.st.asm.emit(Inst::EorReg { width: Width::W64, rd: X13, rn: X9, rm: X11, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::EorReg { width: Width::W64, rd: X14, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd: X13, rn: X13, rm: X14, shift: Shift::Lsl, amount: 0 });
+                self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X13, rm: XZR });
+                self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X9, cond: Cond::Ne });
+                self.store_scalar_to_local(X9, dst)
+            }
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                let hi_cond = match bop {
+                    BinaryOp::Lt | BinaryOp::Le => if signed { Cond::Lt } else { Cond::Cc },
+                    _ => if signed { Cond::Gt } else { Cond::Hi },
+                };
+                let lo_cond = match bop {
+                    BinaryOp::Lt => Cond::Cc,
+                    BinaryOp::Le => Cond::Ls,
+                    BinaryOp::Gt => Cond::Hi,
+                    _ => Cond::Cs,
+                };
+                let cmp_lo = self.st.asm.new_label();
+                let done = self.st.asm.new_label();
+                self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X10, rm: X12 });
+                self.st.asm.b_cond_label(Cond::Eq, cmp_lo);
+                self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X9, cond: hi_cond });
+                self.st.asm.b_label(done);
+                self.st.asm.bind(cmp_lo);
+                self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X11 });
+                self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X9, cond: lo_cond });
+                self.st.asm.bind(done);
+                self.store_scalar_to_local(X9, dst)
+            }
+            BinaryOp::Min(_) | BinaryOp::Max(_) => {
+                let is_min = matches!(bop, BinaryOp::Min(_));
+                let hi_cond = if is_min {
+                    if signed { Cond::Lt } else { Cond::Cc }
+                } else {
+                    if signed { Cond::Gt } else { Cond::Hi }
+                };
+                let lo_cond = if is_min { Cond::Cc } else { Cond::Hi };
+                let take_a = self.st.asm.new_label();
+                let take_b = self.st.asm.new_label();
+                let cmp_lo = self.st.asm.new_label();
+                let done = self.st.asm.new_label();
+                self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X10, rm: X12 });
+                self.st.asm.b_cond_label(Cond::Eq, cmp_lo);
+                self.st.asm.b_cond_label(hi_cond, take_a);
+                self.st.asm.b_label(take_b);
+                self.st.asm.bind(cmp_lo);
+                self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X11 });
+                self.st.asm.b_cond_label(lo_cond, take_a);
+                self.st.asm.bind(take_b);
+                self.store_pair_to_local(X11, X12, dst)?;
+                self.st.asm.b_label(done);
+                self.st.asm.bind(take_a);
+                self.store_pair_to_local(X9, X10, dst)?;
+                self.st.asm.bind(done);
+                Ok(())
+            }
+            BinaryOp::ThreeWay => {
+                let lt_hi = if signed { Cond::Lt } else { Cond::Cc };
+                let gt_hi = if signed { Cond::Gt } else { Cond::Hi };
+                let cmp_lo = self.st.asm.new_label();
+                let is_lt = self.st.asm.new_label();
+                let is_gt = self.st.asm.new_label();
+                let done = self.st.asm.new_label();
+                self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X10, rm: X12 });
+                self.st.asm.b_cond_label(Cond::Eq, cmp_lo);
+                self.st.asm.b_cond_label(lt_hi, is_lt);
+                self.st.asm.b_cond_label(gt_hi, is_gt);
+                self.st.asm.bind(cmp_lo);
+                self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X11 });
+                self.st.asm.b_cond_label(Cond::Cc, is_lt);
+                self.st.asm.b_cond_label(Cond::Hi, is_gt);
+                self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X9, imm16: 0, hw: 0 });
+                self.st.asm.b_label(done);
+                self.st.asm.bind(is_lt);
+                self.st.asm.emit(Inst::MovN { width: Width::W64, rd: X9, imm16: 0, hw: 0 });
+                self.st.asm.b_label(done);
+                self.st.asm.bind(is_gt);
+                self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X9, imm16: 1, hw: 0 });
+                self.st.asm.bind(done);
+                self.store_scalar_to_local(X9, dst)
+            }
+            other => Err(format!("error: unsupported 128-bit BinaryOp {:?} in baseline AArch64", other)),
+        }
+    }
+
     fn emit_binary(
         &mut self,
         dst: Local,
@@ -2097,6 +3187,89 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
         let lay = layout_of(self.st.types, cty)?;
         let size = lay.size();
         let signed = is_signed_scalar(self.st.types, cty);
+        if size == 16 {
+            return self.emit_binary_128(dst, bop, signed, a, b);
+        }
+        let is_float = matches!(self.st.types.view(cty), View::Scalar(Ty::Float(_) | Ty::MaybeNan(_)));
+        if is_float {
+            let is_f32 = size == 4;
+            self.load_operand_scalar(X9, a)?;
+            self.load_operand_scalar(X10, b)?;
+            if is_f32 {
+                self.st.asm.emit(Inst::FmovFromGpr32 { dd: D0, rn: X9 });
+                self.st.asm.emit(Inst::FmovFromGpr32 { dd: D1, rn: X10 });
+            } else {
+                self.st.asm.emit(Inst::FmovFromGpr { dd: D0, rn: X9 });
+                self.st.asm.emit(Inst::FmovFromGpr { dd: D1, rn: X10 });
+            }
+            match bop {
+                BinaryOp::Add(_) => {
+                    if is_f32 {
+                        self.st.asm.emit(Inst::Fadd32 { dd: D0, dn: D0, dm: D1 });
+                    } else {
+                        self.st.asm.emit(Inst::Fadd { dd: D0, dn: D0, dm: D1 });
+                    }
+                }
+                BinaryOp::Sub(_) => {
+                    if is_f32 {
+                        self.st.asm.emit(Inst::Fsub32 { dd: D0, dn: D0, dm: D1 });
+                    } else {
+                        self.st.asm.emit(Inst::Fsub { dd: D0, dn: D0, dm: D1 });
+                    }
+                }
+                BinaryOp::Mul(_) => {
+                    if is_f32 {
+                        self.st.asm.emit(Inst::Fmul32 { dd: D0, dn: D0, dm: D1 });
+                    } else {
+                        self.st.asm.emit(Inst::Fmul { dd: D0, dn: D0, dm: D1 });
+                    }
+                }
+                BinaryOp::Div(_) => {
+                    if is_f32 {
+                        self.st.asm.emit(Inst::Fdiv32 { dd: D0, dn: D0, dm: D1 });
+                    } else {
+                        self.st.asm.emit(Inst::Fdiv { dd: D0, dn: D0, dm: D1 });
+                    }
+                }
+                BinaryOp::Min(_) => self.st.asm.emit(Inst::Fminmax { dd: D0, dn: D0, dm: D1, is_f32, op: 3 }),
+                BinaryOp::Max(_) => self.st.asm.emit(Inst::Fminmax { dd: D0, dn: D0, dm: D1, is_f32, op: 2 }),
+                BinaryOp::Minimum(_) => self.st.asm.emit(Inst::Fminmax { dd: D0, dn: D0, dm: D1, is_f32, op: 1 }),
+                BinaryOp::Maximum(_) => self.st.asm.emit(Inst::Fminmax { dd: D0, dn: D0, dm: D1, is_f32, op: 0 }),
+                BinaryOp::CopySign => {
+                    let sign_mask = if is_f32 { 0x8000_0000u64 } else { 0x8000_0000_0000_0000u64 };
+                    self.st.asm.mov_imm64(X11, sign_mask);
+                    self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X10, rn: X10, rm: X11, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::Mvn { width: Width::W64, rd: X11, rm: X11 });
+                    self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X9, rn: X9, rm: X11, shift: Shift::Lsl, amount: 0 });
+                    self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd: X9, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0 });
+                    return self.store_scalar_to_local(X9, dst);
+                }
+                BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                    if is_f32 {
+                        self.st.asm.emit(Inst::Fcmp32 { dn: D0, dm: D1 });
+                    } else {
+                        self.st.asm.emit(Inst::Fcmp { dn: D0, dm: D1 });
+                    }
+                    let cond = match bop {
+                        BinaryOp::Eq => Cond::Eq,
+                        BinaryOp::Ne => Cond::Ne,
+                        BinaryOp::Lt => Cond::Mi,
+                        BinaryOp::Le => Cond::Ls,
+                        BinaryOp::Gt => Cond::Gt,
+                        _ => Cond::Ge,
+                    };
+                    self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X9, cond });
+                    return self.store_scalar_to_local(X9, dst);
+                }
+                other => return Err(format!("error: unsupported float BinaryOp {:?} in baseline AArch64", other)),
+            }
+            if is_f32 {
+                self.st.asm.emit(Inst::FmovToGpr32 { rd: X9, dn: D0 });
+            } else {
+                self.st.asm.emit(Inst::FmovToGpr { rd: X9, dn: D0 });
+            }
+            return self.store_scalar_to_local(X9, dst);
+        }
         let w = int_width(size);
 
         self.load_operand_scalar(X9, a)?;
@@ -2105,30 +3278,131 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
         emit_normalize_int(&mut self.st.asm, X10, size, signed);
 
         match bop {
-            BinaryOp::Add(_) => {
-                self.st.asm.emit(Inst::AddReg {
-                    width: w,
-                    rd: X9,
-                    rn: X9,
-                    rm: X10,
-                    shift: Shift::Lsl,
-                    amount: 0,
-                });
+            BinaryOp::Add(mode) => {
+                if matches!(mode, Mode::Saturating) {
+                    if !signed && size == 8 {
+                        self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X9, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0 });
+                        self.st.asm.mov_imm64(X11, 0xFFFF_FFFF_FFFF_FFFFu64);
+                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X11, rm: X9, cond: Cond::Cs });
+                    } else if !signed && size < 8 {
+                        let max_v: u64 = match size { 1 => 0xFF, 2 => 0xFFFF, _ => 0xFFFF_FFFF };
+                        self.st.asm.emit(Inst::AddReg { width: Width::W64, rd: X9, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0 });
+                        self.st.asm.mov_imm64(X11, max_v);
+                        self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X11 });
+                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X11, rm: X9, cond: Cond::Hi });
+                    } else if signed && size == 8 {
+                        self.st.asm.mov_imm64(X11, 0x7FFF_FFFF_FFFF_FFFFu64);
+                        self.st.asm.mov_imm64(X12, 0x8000_0000_0000_0000u64);
+                        self.st.asm.emit(Inst::CmpImm { width: Width::W64, rn: X10, imm12: 0, shift12: false });
+                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X12, rn: X11, rm: X12, cond: Cond::Ge });
+                        self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X9, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0 });
+                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X12, rm: X9, cond: Cond::Vs });
+                    } else {
+                        let (min_v, max_v): (u64, u64) = match size {
+                            1 => (0xFFFF_FFFF_FFFF_FF80u64, 0x7Fu64),
+                            2 => (0xFFFF_FFFF_FFFF_8000u64, 0x7FFFu64),
+                            _ => (0xFFFF_FFFF_8000_0000u64, 0x7FFF_FFFFu64),
+                        };
+                        self.st.asm.emit(Inst::AddReg { width: Width::W64, rd: X9, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0 });
+                        self.st.asm.mov_imm64(X11, max_v);
+                        self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X11 });
+                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X11, rm: X9, cond: Cond::Gt });
+                        self.st.asm.mov_imm64(X11, min_v);
+                        self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X11 });
+                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X11, rm: X9, cond: Cond::Lt });
+                    }
+                } else {
+                    self.st.asm.emit(Inst::AddReg {
+                        width: w,
+                        rd: X9,
+                        rn: X9,
+                        rm: X10,
+                        shift: Shift::Lsl,
+                        amount: 0,
+                    });
+                }
                 emit_normalize_int(&mut self.st.asm, X9, size, signed);
             }
-            BinaryOp::Sub(_) => {
-                self.st.asm.emit(Inst::SubReg {
-                    width: w,
-                    rd: X9,
-                    rn: X9,
-                    rm: X10,
-                    shift: Shift::Lsl,
-                    amount: 0,
-                });
+            BinaryOp::Sub(mode) => {
+                if matches!(mode, Mode::Saturating) {
+                    if !signed {
+                        self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X9, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0 });
+                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X9, rm: XZR, cond: Cond::Cs });
+                    } else if size == 8 {
+                        self.st.asm.mov_imm64(X11, 0x7FFF_FFFF_FFFF_FFFFu64);
+                        self.st.asm.mov_imm64(X12, 0x8000_0000_0000_0000u64);
+                        self.st.asm.emit(Inst::CmpImm { width: Width::W64, rn: X10, imm12: 0, shift12: false });
+                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X12, rn: X11, rm: X12, cond: Cond::Lt });
+                        self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X9, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0 });
+                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X12, rm: X9, cond: Cond::Vs });
+                    } else {
+                        let (min_v, max_v): (u64, u64) = match size {
+                            1 => (0xFFFF_FFFF_FFFF_FF80u64, 0x7Fu64),
+                            2 => (0xFFFF_FFFF_FFFF_8000u64, 0x7FFFu64),
+                            _ => (0xFFFF_FFFF_8000_0000u64, 0x7FFF_FFFFu64),
+                        };
+                        self.st.asm.emit(Inst::SubReg { width: Width::W64, rd: X9, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0 });
+                        self.st.asm.mov_imm64(X11, max_v);
+                        self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X11 });
+                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X11, rm: X9, cond: Cond::Gt });
+                        self.st.asm.mov_imm64(X11, min_v);
+                        self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X11 });
+                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X11, rm: X9, cond: Cond::Lt });
+                    }
+                } else {
+                    self.st.asm.emit(Inst::SubReg {
+                        width: w,
+                        rd: X9,
+                        rn: X9,
+                        rm: X10,
+                        shift: Shift::Lsl,
+                        amount: 0,
+                    });
+                }
                 emit_normalize_int(&mut self.st.asm, X9, size, signed);
             }
-            BinaryOp::Mul(_) => {
-                self.st.asm.emit(Inst::Mul { width: w, rd: X9, rn: X9, rm: X10 });
+            BinaryOp::Mul(mode) => {
+                if matches!(mode, Mode::Saturating) {
+                    if !signed && size == 8 {
+                        self.st.asm.emit(Inst::Umulh { rd: X11, rn: X9, rm: X10 });
+                        self.st.asm.emit(Inst::Mul { width: Width::W64, rd: X9, rn: X9, rm: X10 });
+                        self.st.asm.mov_imm64(X12, 0xFFFF_FFFF_FFFF_FFFFu64);
+                        self.st.asm.emit(Inst::CmpImm { width: Width::W64, rn: X11, imm12: 0, shift12: false });
+                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X12, rm: X9, cond: Cond::Ne });
+                    } else if !signed && size < 8 {
+                        let max_v: u64 = match size { 1 => 0xFF, 2 => 0xFFFF, _ => 0xFFFF_FFFF };
+                        self.st.asm.emit(Inst::Mul { width: Width::W64, rd: X9, rn: X9, rm: X10 });
+                        self.st.asm.mov_imm64(X11, max_v);
+                        self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X11 });
+                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X11, rm: X9, cond: Cond::Hi });
+                    } else if signed && size == 8 {
+                        self.st.asm.emit(Inst::EorReg { width: Width::W64, rd: X13, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0 });
+                        self.st.asm.mov_imm64(X11, 0x7FFF_FFFF_FFFF_FFFFu64);
+                        self.st.asm.mov_imm64(X12, 0x8000_0000_0000_0000u64);
+                        self.st.asm.emit(Inst::CmpImm { width: Width::W64, rn: X13, imm12: 0, shift12: false });
+                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X12, rn: X12, rm: X11, cond: Cond::Lt });
+                        self.st.asm.emit(Inst::Smulh { rd: X11, rn: X9, rm: X10 });
+                        self.st.asm.emit(Inst::Mul { width: Width::W64, rd: X9, rn: X9, rm: X10 });
+                        self.st.asm.emit(Inst::AsrImm { width: Width::W64, rd: X13, rn: X9, shift: 63 });
+                        self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X11, rm: X13 });
+                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X12, rm: X9, cond: Cond::Ne });
+                    } else {
+                        let (min_v, max_v): (u64, u64) = match size {
+                            1 => (0xFFFF_FFFF_FFFF_FF80u64, 0x7Fu64),
+                            2 => (0xFFFF_FFFF_FFFF_8000u64, 0x7FFFu64),
+                            _ => (0xFFFF_FFFF_8000_0000u64, 0x7FFF_FFFFu64),
+                        };
+                        self.st.asm.emit(Inst::Mul { width: Width::W64, rd: X9, rn: X9, rm: X10 });
+                        self.st.asm.mov_imm64(X11, max_v);
+                        self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X11 });
+                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X11, rm: X9, cond: Cond::Gt });
+                        self.st.asm.mov_imm64(X11, min_v);
+                        self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X11 });
+                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X11, rm: X9, cond: Cond::Lt });
+                    }
+                } else {
+                    self.st.asm.emit(Inst::Mul { width: w, rd: X9, rn: X9, rm: X10 });
+                }
                 emit_normalize_int(&mut self.st.asm, X9, size, signed);
             }
             BinaryOp::Div(_) => {
@@ -2199,11 +3473,19 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 self.st.asm.emit(Inst::Mvn { width: Width::W64, rd: X9, rm: X9 });
                 emit_normalize_int(&mut self.st.asm, X9, size, signed);
             }
-            BinaryOp::Shl(_) => {
+            BinaryOp::Shl(mode) => {
+                if matches!(mode, Mode::Wrapping) && size <= 4 {
+                    self.st.asm.mov_imm64(X11, (size * 8) - 1);
+                    self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X10, rn: X10, rm: X11, shift: Shift::Lsl, amount: 0 });
+                }
                 self.st.asm.emit(Inst::LslReg { width: w, rd: X9, rn: X9, rm: X10 });
                 emit_normalize_int(&mut self.st.asm, X9, size, signed);
             }
-            BinaryOp::Shr(_) => {
+            BinaryOp::Shr(mode) => {
+                if matches!(mode, Mode::Wrapping) && size <= 4 {
+                    self.st.asm.mov_imm64(X11, (size * 8) - 1);
+                    self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X10, rn: X10, rm: X11, shift: Shift::Lsl, amount: 0 });
+                }
                 if signed {
                     self.st.asm.emit(Inst::AsrReg { width: Width::W64, rd: X9, rn: X9, rm: X10 });
                 } else {
@@ -2451,7 +3733,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
             Intrinsic::Wide(wop, ty) => {
                 let res_ty = self.resolve_ty(ty)?;
                 let _ = layout_of(self.st.types, res_ty)?;
-                let shape = shape_of(self.st.types, res_ty)?;
+                let shape = shape_of(self.st.types, res_ty).map_err(|e| format!("{e} [wide]"))?;
                 let Some((off0, fty0)) = shape.field(0, 0) else {
                     return Err(String::from("error: Wide intrinsic missing field 0"));
                 };
@@ -2462,33 +3744,140 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 let lay1 = layout_of(self.st.types, fty1)?;
                 let signed = is_signed_scalar(self.st.types, fty0);
                 let sz = lay0.size();
+                if sz == 16 {
+                    return self.emit_wide_128(wop, dst_slot.fp_offset, off0, off1, lay1.size(), signed, &ops);
+                }
                 let w = int_width(sz);
                 self.load_operand_scalar(X9, ops[0])?;
                 self.load_operand_scalar(X10, ops[1])?;
+                emit_normalize_int(&mut self.st.asm, X9, sz, signed);
+                emit_normalize_int(&mut self.st.asm, X10, sz, signed);
                 match wop {
                     WideOp::OverflowingAdd => {
-                        self.st.asm.emit(Inst::AddsReg {
-                            width: w,
-                            rd: X11,
-                            rn: X9,
-                            rm: X10,
-                            shift: Shift::Lsl,
-                            amount: 0,
-                        });
-                        let ov_cond = if signed { Cond::Vs } else { Cond::Cs };
-                        self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X12, cond: ov_cond });
+                        let has_carry = ops.len() >= 3;
+                        if has_carry {
+                            self.load_operand_scalar(X14, ops[2])?;
+                            self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X13, imm16: 1, hw: 0 });
+                            self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X14, rn: X14, rm: X13, shift: Shift::Lsl, amount: 0 });
+                        }
+                        if sz == 8 {
+                            let ov_cond = if signed { Cond::Vs } else { Cond::Cs };
+                            self.st.asm.emit(Inst::AddsReg {
+                                width: Width::W64,
+                                rd: X11,
+                                rn: X9,
+                                rm: X10,
+                                shift: Shift::Lsl,
+                                amount: 0,
+                            });
+                            self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X12, cond: ov_cond });
+                            if has_carry {
+                                self.st.asm.emit(Inst::AddsReg {
+                                    width: Width::W64,
+                                    rd: X11,
+                                    rn: X11,
+                                    rm: X14,
+                                    shift: Shift::Lsl,
+                                    amount: 0,
+                                });
+                                self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X13, cond: ov_cond });
+                                self.st.asm.emit(Inst::OrrReg {
+                                    width: Width::W64,
+                                    rd: X12,
+                                    rn: X12,
+                                    rm: X13,
+                                    shift: Shift::Lsl,
+                                    amount: 0,
+                                });
+                            }
+                        } else {
+                            self.st.asm.emit(Inst::AddReg {
+                                width: Width::W64,
+                                rd: X11,
+                                rn: X9,
+                                rm: X10,
+                                shift: Shift::Lsl,
+                                amount: 0,
+                            });
+                            if has_carry {
+                                self.st.asm.emit(Inst::AddReg {
+                                    width: Width::W64,
+                                    rd: X11,
+                                    rn: X11,
+                                    rm: X14,
+                                    shift: Shift::Lsl,
+                                    amount: 0,
+                                });
+                            }
+                            self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X13, rm: X11 });
+                            emit_normalize_int(&mut self.st.asm, X13, sz, signed);
+                            self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X11, rm: X13 });
+                            self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X12, cond: Cond::Ne });
+                            emit_normalize_int(&mut self.st.asm, X11, sz, signed);
+                        }
                     }
                     WideOp::OverflowingSub => {
-                        self.st.asm.emit(Inst::SubsReg {
-                            width: w,
-                            rd: X11,
-                            rn: X9,
-                            rm: X10,
-                            shift: Shift::Lsl,
-                            amount: 0,
-                        });
-                        let ov_cond = if signed { Cond::Vs } else { Cond::Cc };
-                        self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X12, cond: ov_cond });
+                        let has_borrow = ops.len() >= 3;
+                        if has_borrow {
+                            self.load_operand_scalar(X14, ops[2])?;
+                            self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X13, imm16: 1, hw: 0 });
+                            self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X14, rn: X14, rm: X13, shift: Shift::Lsl, amount: 0 });
+                        }
+                        if sz == 8 {
+                            let ov_cond = if signed { Cond::Vs } else { Cond::Cc };
+                            self.st.asm.emit(Inst::SubsReg {
+                                width: Width::W64,
+                                rd: X11,
+                                rn: X9,
+                                rm: X10,
+                                shift: Shift::Lsl,
+                                amount: 0,
+                            });
+                            self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X12, cond: ov_cond });
+                            if has_borrow {
+                                self.st.asm.emit(Inst::SubsReg {
+                                    width: Width::W64,
+                                    rd: X11,
+                                    rn: X11,
+                                    rm: X14,
+                                    shift: Shift::Lsl,
+                                    amount: 0,
+                                });
+                                self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X13, cond: ov_cond });
+                                self.st.asm.emit(Inst::OrrReg {
+                                    width: Width::W64,
+                                    rd: X12,
+                                    rn: X12,
+                                    rm: X13,
+                                    shift: Shift::Lsl,
+                                    amount: 0,
+                                });
+                            }
+                        } else {
+                            self.st.asm.emit(Inst::SubReg {
+                                width: Width::W64,
+                                rd: X11,
+                                rn: X9,
+                                rm: X10,
+                                shift: Shift::Lsl,
+                                amount: 0,
+                            });
+                            if has_borrow {
+                                self.st.asm.emit(Inst::SubReg {
+                                    width: Width::W64,
+                                    rd: X11,
+                                    rn: X11,
+                                    rm: X14,
+                                    shift: Shift::Lsl,
+                                    amount: 0,
+                                });
+                            }
+                            self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X13, rm: X11 });
+                            emit_normalize_int(&mut self.st.asm, X13, sz, signed);
+                            self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X11, rm: X13 });
+                            self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X12, cond: Cond::Ne });
+                            emit_normalize_int(&mut self.st.asm, X11, sz, signed);
+                        }
                     }
                     WideOp::OverflowingMul => {
                         self.st.asm.emit(Inst::Mul { width: w, rd: X11, rn: X9, rm: X10 });
@@ -2518,7 +3907,31 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                             } else {
                                 self.st.asm.emit(Inst::Umulh { rd: X12, rn: X9, rm: X10 });
                             }
+                            if ops.len() >= 4 {
+                                let mut ai = 2;
+                                while ai < 4 {
+                                    self.load_operand_scalar(X13, ops[ai])?;
+                                    if signed {
+                                        self.st.asm.emit(Inst::AsrImm { width: Width::W64, rd: X14, rn: X13, shift: 63 });
+                                    } else {
+                                        self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X14, imm16: 0, hw: 0 });
+                                    }
+                                    self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd: X11, rn: X11, rm: X13, shift: Shift::Lsl, amount: 0 });
+                                    self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X15, cond: Cond::Cs });
+                                    self.st.asm.emit(Inst::AddReg { width: Width::W64, rd: X12, rn: X12, rm: X14, shift: Shift::Lsl, amount: 0 });
+                                    self.st.asm.emit(Inst::AddReg { width: Width::W64, rd: X12, rn: X12, rm: X15, shift: Shift::Lsl, amount: 0 });
+                                    ai += 1;
+                                }
+                            }
                         } else {
+                            if ops.len() >= 4 {
+                                self.load_operand_scalar(X13, ops[2])?;
+                                emit_normalize_int(&mut self.st.asm, X13, sz, signed);
+                                self.st.asm.emit(Inst::AddReg { width: Width::W64, rd: X11, rn: X11, rm: X13, shift: Shift::Lsl, amount: 0 });
+                                self.load_operand_scalar(X13, ops[3])?;
+                                emit_normalize_int(&mut self.st.asm, X13, sz, signed);
+                                self.st.asm.emit(Inst::AddReg { width: Width::W64, rd: X11, rn: X11, rm: X13, shift: Shift::Lsl, amount: 0 });
+                            }
                             let shift = (sz * 8) as u8;
                             self.st.asm.emit(Inst::LsrImm { width: Width::W64, rd: X12, rn: X11, shift });
                         }
@@ -2978,7 +4391,7 @@ pub fn compile_units(
             next_storage: 0,
         };
         ctx.emit_prologue();
-        ctx.emit_body(body)?;
+        ctx.emit_body(body).map_err(|e| format!("{e} [fn_idx={wi} fn_id={}]", id.to_bits()))?;
         ctx.emit_epilogue();
     }
 

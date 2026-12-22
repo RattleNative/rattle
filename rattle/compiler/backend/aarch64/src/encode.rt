@@ -445,6 +445,40 @@ pub fn encode_inst(inst: Inst) -> u32 {
         Inst::FcmpZero { dn } => 0x1E60_2008 | (dn.index() << 5),
         Inst::Scvtf { dd, rn } => 0x9E62_0000 | (rn.index() << 5) | dd.index(),
         Inst::Fcvtzs { rd, dn } => 0x9E78_0000 | (dn.index() << 5) | rd.index(),
+        Inst::FmovFromGpr32 { dd, rn } => 0x1E27_0000 | (rn.index() << 5) | dd.index(),
+        Inst::FmovToGpr32 { rd, dn } => 0x1E26_0000 | (dn.index() << 5) | rd.index(),
+        Inst::FcvtS2D { dd, dn } => 0x1E22_C000 | (dn.index() << 5) | dd.index(),
+        Inst::FcvtD2S { dd, dn } => 0x1E62_4000 | (dn.index() << 5) | dd.index(),
+        Inst::Ucvtf { dd, rn } => 0x9E63_0000 | (rn.index() << 5) | dd.index(),
+        Inst::Scvtf32 { dd, rn } => 0x9E22_0000 | (rn.index() << 5) | dd.index(),
+        Inst::Ucvtf32 { dd, rn } => 0x9E23_0000 | (rn.index() << 5) | dd.index(),
+        Inst::Fcvtzu { rd, dn } => 0x9E79_0000 | (dn.index() << 5) | rd.index(),
+        Inst::Fcvtzs32 { rd, dn } => 0x9E38_0000 | (dn.index() << 5) | rd.index(),
+        Inst::Fcvtzu32 { rd, dn } => 0x9E39_0000 | (dn.index() << 5) | rd.index(),
+        Inst::Fneg { dd, dn } => 0x1E61_4000 | (dn.index() << 5) | dd.index(),
+        Inst::Fneg32 { dd, dn } => 0x1E21_4000 | (dn.index() << 5) | dd.index(),
+        Inst::Fabs { dd, dn } => 0x1E60_C000 | (dn.index() << 5) | dd.index(),
+        Inst::Fabs32 { dd, dn } => 0x1E20_C000 | (dn.index() << 5) | dd.index(),
+        Inst::Fsqrt { dd, dn } => 0x1E61_C000 | (dn.index() << 5) | dd.index(),
+        Inst::Fsqrt32 { dd, dn } => 0x1E21_C000 | (dn.index() << 5) | dd.index(),
+        Inst::Frint { dd, dn, is_f32, rmode } => {
+            let ftype = if is_f32 { 0u32 } else { 1u32 };
+            0x1E24_4000 | (ftype << 22) | (((rmode & 7) as u32) << 15) | (dn.index() << 5) | dd.index()
+        }
+        Inst::Fadd32 { dd, dn, dm } => 0x1E20_2800 | (dm.index() << 16) | (dn.index() << 5) | dd.index(),
+        Inst::Fsub32 { dd, dn, dm } => 0x1E20_3800 | (dm.index() << 16) | (dn.index() << 5) | dd.index(),
+        Inst::Fmul32 { dd, dn, dm } => 0x1E20_0800 | (dm.index() << 16) | (dn.index() << 5) | dd.index(),
+        Inst::Fdiv32 { dd, dn, dm } => 0x1E20_1800 | (dm.index() << 16) | (dn.index() << 5) | dd.index(),
+        Inst::Fcmp32 { dn, dm } => 0x1E20_2000 | (dm.index() << 16) | (dn.index() << 5),
+        Inst::Fminmax { dd, dn, dm, is_f32, op } => {
+            // op: 0=FMAX, 1=FMIN, 2=FMAXNM, 3=FMINNM
+            let ftype = if is_f32 { 0u32 } else { 1u32 };
+            0x1E20_4800 | (ftype << 22) | (((op & 3) as u32) << 12) | (dm.index() << 16) | (dn.index() << 5) | dd.index()
+        }
+        Inst::Fmadd { dd, dn, dm, da, is_f32 } => {
+            let ftype = if is_f32 { 0u32 } else { 1u32 };
+            0x1F00_0000 | (ftype << 22) | (dm.index() << 16) | (da.index() << 10) | (dn.index() << 5) | dd.index()
+        }
     }
 }
 
