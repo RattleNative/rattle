@@ -316,6 +316,22 @@ struct InFolders {
     unlisted: Vec<u32>,
 }
 
+fn open_dir_readonly(path: &std::path::Path) -> Option<std::fs::File> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(path).ok()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+            .open(path)
+            .ok()
+    }
+}
+
 /// All of them, in the order of the host's list.
 impl std::ops::Deref for Lower {
     type Target = [Below];
@@ -329,7 +345,7 @@ impl Lower {
         // (the system may let a process open only a few files, and the check needs some to read with)
         let mut room = 0..128;
         let folder = |b: &Below| {
-            let open = || (room.next()).and_then(|_| std::fs::File::open(b.dir.join(CARRIED)).ok());
+            let open = || (room.next()).and_then(|_| open_dir_readonly(&b.dir.join(CARRIED)));
             (b.archive.is_none() && b.is_a_steps()).then(open)
         };
         let folders = below.iter().map(folder).collect();

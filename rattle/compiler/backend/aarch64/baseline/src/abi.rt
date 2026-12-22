@@ -348,7 +348,7 @@ pub fn compute_func_abi(
 pub fn shape_of<'a>(types: &'a Types<'_>, ty: Concrete) -> Result<&'a Shape, String> {
     types
         .try_shape(ty)
-        .ok_or_else(|| String::from("error: missing shape for composite MIR type"))
+        .ok_or_else(|| format!("error: missing shape for composite MIR type ({:?})", types.view(ty)))
 }
 
 /// Compute element type of a concrete array or simd type.

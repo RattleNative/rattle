@@ -264,6 +264,20 @@ pub enum Inst {
     Brk { imm16: u16 },
     Nop,
     Dmb { option: u8 },
+    Clrex,
+    Yield,
+
+    // Exclusives (atomic load-acquire / store-release)
+    Ldaxr { size: u8, rt: Reg, rn: Reg },
+    Stlxr { size: u8, rs: Reg, rt: Reg, rn: Reg },
+
+    // Bit manipulation & widening multiply
+    Clz { width: Width, rd: Reg, rn: Reg },
+    Rbit { width: Width, rd: Reg, rn: Reg },
+    Rev { width: Width, rd: Reg, rn: Reg },
+    Rev16 { width: Width, rd: Reg, rn: Reg },
+    Umulh { rd: Reg, rn: Reg, rm: Reg },
+    Smulh { rd: Reg, rn: Reg, rm: Reg },
 
     // Double-precision floating point (D0..=D31)
     FmovReg { dd: DReg, dn: DReg },

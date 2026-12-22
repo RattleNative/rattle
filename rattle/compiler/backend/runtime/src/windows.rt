@@ -582,6 +582,8 @@ fn system_call(name: &str) -> Code {
         sys_write()
     } else if name == "openat" {
         sys_openat()
+    } else if name == "open" {
+        sys_open()
     } else if name == "close" {
         sys_close()
     } else if name == "lseek" {
@@ -594,12 +596,22 @@ fn system_call(name: &str) -> Code {
         sys_fstat()
     } else if name == "newfstatat" {
         sys_newfstatat()
-    } else if name == "renameat2" {
+    } else if name == "stat" || name == "lstat" {
+        sys_stat()
+    } else if name == "renameat2" || name == "renameat" {
         sys_renameat2()
+    } else if name == "rename" {
+        sys_rename()
     } else if name == "unlinkat" {
         sys_unlinkat()
+    } else if name == "unlink" {
+        sys_unlink()
+    } else if name == "rmdir" {
+        sys_rmdir()
     } else if name == "mkdirat" {
         sys_mkdirat()
+    } else if name == "mkdir" {
+        sys_mkdir()
     } else if name == "ftruncate" {
         sys_ftruncate()
     } else if name == "getdents64" {
@@ -1843,6 +1855,71 @@ fn sys_mkdirat() -> Code {
     asm.emit(Alu(Add, Rsp, Imm(40)));
     asm.emit(Ret);
 
+    asm.finish_short()
+}
+
+fn sys_mkdir() -> Code {
+    let mut asm = Assembler::new();
+    let io_err = asm.new_label();
+    let to_io_err = io_err.label();
+
+    asm.emit(Alu(Sub, Rsp, Imm(40)));
+    asm.emit(Mov(Rcx, Reg(Rdi))); // lpPathName
+    asm.emit(Mov(Rdx, Imm(0))); // lpSecurityAttributes = NULL
+    call_iat(&mut asm, IAT_CREATE_DIRECTORY_A);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_io_err);
+
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Alu(Add, Rsp, Imm(40)));
+    asm.emit(Ret);
+
+    asm.bind(io_err);
+    emit_win_err_to_errno(&mut asm);
+    asm.emit(Alu(Add, Rsp, Imm(40)));
+    asm.emit(Ret);
+
+    asm.finish_short()
+}
+
+fn sys_open() -> Code {
+    let mut asm = Assembler::new();
+    asm.emit(Mov(Rcx, Reg(Rdx)));
+    asm.emit(Mov(Rdx, Reg(Rsi)));
+    asm.emit(Mov(Rsi, Reg(Rdi)));
+    asm.refer(Jump, Symbol::Runtime(Runtime::SystemCall(ItemId::root("openat"))));
+    asm.finish_short()
+}
+
+fn sys_stat() -> Code {
+    let mut asm = Assembler::new();
+    asm.emit(Mov(Rdx, Reg(Rsi)));
+    asm.emit(Mov(Rsi, Reg(Rdi)));
+    asm.refer(Jump, Symbol::Runtime(Runtime::SystemCall(ItemId::root("newfstatat"))));
+    asm.finish_short()
+}
+
+fn sys_rename() -> Code {
+    let mut asm = Assembler::new();
+    asm.emit(Mov(Rcx, Reg(Rsi)));
+    asm.emit(Mov(Rsi, Reg(Rdi)));
+    asm.refer(Jump, Symbol::Runtime(Runtime::SystemCall(ItemId::root("renameat2"))));
+    asm.finish_short()
+}
+
+fn sys_unlink() -> Code {
+    let mut asm = Assembler::new();
+    asm.emit(Mov(Rsi, Reg(Rdi)));
+    asm.emit(Mov(Rdx, Imm(0)));
+    asm.refer(Jump, Symbol::Runtime(Runtime::SystemCall(ItemId::root("unlinkat"))));
+    asm.finish_short()
+}
+
+fn sys_rmdir() -> Code {
+    let mut asm = Assembler::new();
+    asm.emit(Mov(Rsi, Reg(Rdi)));
+    asm.emit(Mov(Rdx, Imm(0x200)));
+    asm.refer(Jump, Symbol::Runtime(Runtime::SystemCall(ItemId::root("unlinkat"))));
     asm.finish_short()
 }
 

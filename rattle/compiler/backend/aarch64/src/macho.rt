@@ -257,6 +257,15 @@ impl MachoBuilder {
         start
     }
 
+    /// Overwrite an 8-byte little-endian integer inside `__DATA,__data` at `offset`.
+    pub fn set_data_u64(&mut self, offset: usize, value: u64) {
+        let mut i = 0;
+        while i < 8 && offset + i < self.data.len() {
+            self.data[offset + i] = ((value >> (i * 8)) & 0xFF) as u8;
+            i += 1;
+        }
+    }
+
     /// Append initialized bytes to `__DATA,__data` and return their starting offset.
     pub fn add_data(&mut self, bytes: &[u8], align: usize) -> usize {
         let a = if align == 0 { 1 } else { align };
@@ -271,7 +280,7 @@ impl MachoBuilder {
     }
 
     /// Register an imported symbol name (e.g. `b"_write"`) from `/usr/lib/libSystem.B.dylib`
-    /// and return its GOT index.
+    /// and return its GOT index. Supports up to `PAGE_SIZE / 8` (2048) imports in `__DATA_CONST,__got`.
     pub fn add_import(&mut self, sym_name: &[u8]) -> usize {
         let idx = self.imports.len();
         self.imports.push(sym_name.to_vec());
@@ -407,7 +416,7 @@ impl MachoBuilder {
         let header_and_cmds = 32 + sizeofcmds;
         let text_off = align_up(header_and_cmds, 16);
         let text_size = self.text.len();
-        let rodata_off = align_up(text_off + text_size, 8);
+        let rodata_off = align_up(text_off + text_size, 16);
         let rodata_size = self.rodata.len();
         let text_seg_size = align_up(rodata_off + rodata_size, PAGE_SIZE);
 
@@ -564,7 +573,7 @@ impl MachoBuilder {
             rodata_vmaddr,
             rodata_size as u64,
             rodata_off as u32,
-            3, // 8-byte aligned
+            4, // 16-byte aligned
             S_REGULAR,
         );
 

@@ -1,0 +1,149 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! End-to-end native ARM64 macOS test exercising full Rattle `std`:
+//! - `println!` formatting
+//! - `Vec`, `String`, `Box` (heap allocator + TLS + `_mmap`)
+//! - `Arc<Mutex<u64>>` + 2 spawned `std::thread::spawn` threads (`2 * 1000 = 2000`)
+//! - `std::env::args()` (CLI argument passed on macOS)
+//! - `std::fs::{write, read_to_string, metadata, rename, remove_file}`
+
+#![targets("x86_64-linux")]
+
+use std::env;
+use std::fs;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn check_heap() -> bool {
+    let boxed = Box::new(42u64);
+    let mut nums = Vec::new();
+    let mut i: u64 = 1;
+    while i <= 10 {
+        nums.push(i);
+        i += 1;
+    }
+    let mut sum: u64 = 0;
+    let mut j = 0;
+    while j < nums.len() {
+        sum += nums[j];
+        j += 1;
+    }
+    let mut msg = String::from("rattle");
+    msg.push_str("-heap");
+    *boxed == 42 && sum == 55 && msg == "rattle-heap"
+}
+
+#[partial]
+fn check_threads() -> u64 {
+    let counter = Arc::new(Mutex::new(0u64));
+    let c1 = Arc::clone(&counter);
+    let c2 = Arc::clone(&counter);
+
+    let h1 = thread::spawn(move || {
+        let mut i = 0;
+        while i < 1000 {
+            let mut guard = c1.lock();
+            *guard += 1;
+            drop(guard);
+            i += 1;
+        }
+    });
+
+    let h2 = thread::spawn(move || {
+        let mut i = 0;
+        while i < 1000 {
+            let mut guard = c2.lock();
+            *guard += 1;
+            drop(guard);
+            i += 1;
+        }
+    });
+
+    h1.join();
+    h2.join();
+    let final_guard = counter.lock();
+    *final_guard
+}
+
+#[unconfined]
+fn check_args() -> Option<String> {
+    let mut args = env::args();
+    let _prog = args.next();
+    args.next()
+}
+
+#[unconfined]
+fn check_fs() -> bool {
+    let p1 = "/tmp/rattle_std_full_test.txt";
+    let p2 = "/tmp/rattle_std_full_renamed.txt";
+    let payload = "rattle-arm64-std-ok";
+
+    let _ = fs::remove_file(p1);
+    let _ = fs::remove_file(p2);
+
+    if fs::write(p1, payload).is_err() {
+        return false;
+    }
+    let Ok(read1) = fs::read_to_string(p1) else {
+        return false;
+    };
+    if read1 != payload {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(p1) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != (payload.len() as u64) {
+        return false;
+    }
+    if fs::rename(p1, p2).is_err() {
+        return false;
+    }
+    let Ok(read2) = fs::read_to_string(p2) else {
+        return false;
+    };
+    if read2 != payload {
+        return false;
+    }
+    if fs::remove_file(p2).is_err() {
+        return false;
+    }
+    true
+}
+
+#[unconfined]
+fn main() -> u8 {
+    // 1. Heap: Box, Vec, String
+    if !check_heap() {
+        println!("heap: fail");
+        return 1;
+    }
+    println!("heap: ok");
+
+    // 2. Threads: Arc<Mutex<u64>> across 2 spawned threads
+    let total = check_threads();
+    println!("threads: total={total}");
+    if total != 2000 {
+        return 2;
+    }
+
+    // 3. CLI arguments
+    let Some(arg) = check_args() else {
+        println!("arg=<missing>");
+        return 3;
+    };
+    println!("arg={arg}");
+    if arg != "hello-arg" {
+        return 3;
+    }
+
+    // 4. Filesystem: write, read_to_string, metadata, rename, remove_file
+    if !check_fs() {
+        println!("fs: fail");
+        return 4;
+    }
+    println!("fs: ok");
+
+    0
+}

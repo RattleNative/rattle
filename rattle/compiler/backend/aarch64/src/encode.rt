@@ -392,6 +392,39 @@ pub fn encode_inst(inst: Inst) -> u32 {
         Inst::Brk { imm16 } => 0xD420_0000 | ((imm16 as u32) << 5),
         Inst::Nop => 0xD503_201F,
         Inst::Dmb { option } => 0xD503_30BF | (((option & 0xF) as u32) << 8),
+        Inst::Clrex => 0xD503_3F5F,
+        Inst::Yield => 0xD503_203F,
+
+        Inst::Ldaxr { size, rt, rn } => {
+            (((size & 3) as u32) << 30) | 0x085F_FC00 | (rn.index() << 5) | rt.index()
+        }
+        Inst::Stlxr { size, rs, rt, rn } => {
+            (((size & 3) as u32) << 30)
+                | 0x0800_FC00
+                | (rs.index() << 16)
+                | (rn.index() << 5)
+                | rt.index()
+        }
+
+        Inst::Clz { width, rd, rn } => {
+            (width.sf() << 31) | 0x5AC0_1000 | (rn.index() << 5) | rd.index()
+        }
+        Inst::Rbit { width, rd, rn } => {
+            (width.sf() << 31) | 0x5AC0_0000 | (rn.index() << 5) | rd.index()
+        }
+        Inst::Rev { width, rd, rn } => match width {
+            Width::W32 => 0x5AC0_0800 | (rn.index() << 5) | rd.index(),
+            Width::W64 => 0xDAC0_0C00 | (rn.index() << 5) | rd.index(),
+        },
+        Inst::Rev16 { width, rd, rn } => {
+            (width.sf() << 31) | 0x5AC0_0400 | (rn.index() << 5) | rd.index()
+        }
+        Inst::Umulh { rd, rn, rm } => {
+            0x9BC0_7C00 | (rm.index() << 16) | (rn.index() << 5) | rd.index()
+        }
+        Inst::Smulh { rd, rn, rm } => {
+            0x9B40_7C00 | (rm.index() << 16) | (rn.index() << 5) | rd.index()
+        }
 
         Inst::FmovReg { dd, dn } => 0x1E60_4000 | (dn.index() << 5) | dd.index(),
         Inst::FmovFromGpr { dd, rn } => 0x9E67_0000 | (rn.index() << 5) | dd.index(),
