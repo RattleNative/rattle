@@ -115,21 +115,89 @@ impl Assembler {
         push_u32_le(&mut self.bytes, encode_inst(inst));
     }
 
-    /// Emit a 64-bit immediate into `rd` using `MOVZ` followed by `MOVK` only for non-zero halfwords.
+    /// Emit a 64-bit immediate into `rd` using optimal `MOVZ`/`MOVN` + `MOVK`.
     pub fn mov_imm64(&mut self, rd: Reg, value: u64) {
-        let h0 = (value & 0xFFFF) as u16;
-        let h1 = ((value >> 16) & 0xFFFF) as u16;
-        let h2 = ((value >> 32) & 0xFFFF) as u16;
-        let h3 = ((value >> 48) & 0xFFFF) as u16;
-        self.emit(Inst::MovZ { width: Width::W64, rd, imm16: h0, hw: 0 });
-        if h1 != 0 {
-            self.emit(Inst::MovK { width: Width::W64, rd, imm16: h1, hw: 1 });
+        if value == 0 {
+            self.emit(Inst::MovZ { width: Width::W64, rd, imm16: 0, hw: 0 });
+            return;
         }
-        if h2 != 0 {
-            self.emit(Inst::MovK { width: Width::W64, rd, imm16: h2, hw: 2 });
+        let h = [
+            (value & 0xFFFF) as u16,
+            ((value >> 16) & 0xFFFF) as u16,
+            ((value >> 32) & 0xFFFF) as u16,
+            ((value >> 48) & 0xFFFF) as u16,
+        ];
+        let mut z_cnt = 0usize;
+        let mut f_cnt = 0usize;
+        let mut i = 0usize;
+        while i < 4 {
+            if h[i] == 0 {
+                z_cnt += 1;
+            } else if h[i] == 0xFFFF {
+                f_cnt += 1;
+            }
+            i += 1;
         }
-        if h3 != 0 {
-            self.emit(Inst::MovK { width: Width::W64, rd, imm16: h3, hw: 3 });
+        if f_cnt > z_cnt {
+            let mut first = 4usize;
+            let mut j = 0usize;
+            while j < 4 {
+                if h[j] != 0xFFFF {
+                    first = j;
+                    break;
+                }
+                j += 1;
+            }
+            if first == 4 {
+                self.emit(Inst::MovN { width: Width::W64, rd, imm16: 0, hw: 0 });
+                return;
+            }
+            self.emit(Inst::MovN {
+                width: Width::W64,
+                rd,
+                imm16: !h[first],
+                hw: first as u8,
+            });
+            let mut k = first + 1;
+            while k < 4 {
+                if h[k] != 0xFFFF {
+                    self.emit(Inst::MovK {
+                        width: Width::W64,
+                        rd,
+                        imm16: h[k],
+                        hw: k as u8,
+                    });
+                }
+                k += 1;
+            }
+        } else {
+            let mut first = 0usize;
+            let mut j = 0usize;
+            while j < 4 {
+                if h[j] != 0 {
+                    first = j;
+                    break;
+                }
+                j += 1;
+            }
+            self.emit(Inst::MovZ {
+                width: Width::W64,
+                rd,
+                imm16: h[first],
+                hw: first as u8,
+            });
+            let mut k = first + 1;
+            while k < 4 {
+                if h[k] != 0 {
+                    self.emit(Inst::MovK {
+                        width: Width::W64,
+                        rd,
+                        imm16: h[k],
+                        hw: k as u8,
+                    });
+                }
+                k += 1;
+            }
         }
     }
 

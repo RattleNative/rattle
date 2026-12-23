@@ -93,6 +93,8 @@ pub struct LocalSlot {
     pub home: LocalHome,
     /// If `> 0`, local is a single-def, single-block temporary with this many static reads.
     pub temp_uses: u32,
+    /// True if local is never mutated after initialization (safe for zero-instruction copy aliasing).
+    pub immutable: bool,
 }
 
 /// Complete frame and calling-convention layout for one concrete function instance.
@@ -252,6 +254,7 @@ fn scan_storage(
                     fp_offset: fp_off,
                     home: LocalHome::Stack,
                     temp_uses: 0,
+                    immutable: false,
                 });
                 scan_storage(inner, env, types, cursor, slots)?;
             }
@@ -276,6 +279,89 @@ fn scan_storage(
         }
     }
     Ok(())
+}
+
+/// Returns true if `body` contains no statements.
+pub fn body_is_empty(body: Body<'_>) -> bool {
+    let mut it = body;
+    it.next().is_none()
+}
+
+/// Returns true if `body` contains an `Exit(d)` targeting the enclosing scope at `depth`.
+pub fn body_exits_to_depth(body: Body<'_>, depth: u32) -> bool {
+    let mut it = body;
+    while let Some(stmt) = it.next() {
+        match stmt {
+            Statement::Exit(d) => {
+                if d == depth {
+                    return true;
+                }
+            }
+            Statement::WithStorage(_, _, inner) | Statement::WithWitness(_, _, _, _, inner) => {
+                if body_exits_to_depth(inner, depth) {
+                    return true;
+                }
+            }
+            Statement::Block(inner) | Statement::Loop(inner) => {
+                if body_exits_to_depth(inner, depth + 1) {
+                    return true;
+                }
+            }
+            Statement::Cond(_, t, f) => {
+                if body_exits_to_depth(t, depth) || body_exits_to_depth(f, depth) {
+                    return true;
+                }
+            }
+            Statement::Switch(_, arms, otherwise) => {
+                if body_exits_to_depth(otherwise, depth) {
+                    return true;
+                }
+                let mut ait = arms;
+                while let Some(arm) = ait.next() {
+                    if body_exits_to_depth(arm.body, depth) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Returns true if every path through `body` diverges (`Abort`, `Unreachable`, or `Return`).
+/// Does NOT treat `Exit` as diverging.
+pub fn body_always_diverges(body: Body<'_>) -> bool {
+    let mut it = body;
+    while let Some(stmt) = it.next() {
+        match stmt {
+            Statement::Abort(_) | Statement::Unreachable | Statement::Return(_) => {
+                return true;
+            }
+            Statement::WithStorage(_, _, inner) | Statement::WithWitness(_, _, _, _, inner) => {
+                if body_always_diverges(inner) {
+                    return true;
+                }
+            }
+            Statement::Cond(_, t, f) => {
+                if body_always_diverges(t) && body_always_diverges(f) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn rv_may_flush(rv: &Rvalue<'_>) -> bool {
+    match rv {
+        Rvalue::Intrinsic(_, _) => true,
+        Rvalue::Unary(_, ty, _) | Rvalue::Binary(_, ty, _, _) => {
+            matches!(ty, Ty::Int(IntTy::U128 | IntTy::I128) | Ty::Term(_))
+        }
+        _ => false,
+    }
 }
 
 #[derive(Drop)]
@@ -455,34 +541,49 @@ impl UseScan {
         }
     }
 
-    /// Loop-weighted reference & single-block temporary analyzer.
+    /// Loop-weighted reference & single-region temporary analyzer.
+    /// Regions match `lower.rt` flush boundaries exactly so no `temp_uses > 0`
+    /// local can ever cross a `flush_all_caches()` point.
     fn scan_body(&mut self, body: Body<'_>, loop_depth: u32) {
         let my_body = self.next_body_id;
         self.next_body_id += 1;
+        let _ = self.scan_body_with_id(body, my_body, loop_depth);
+    }
+
+    fn scan_body_with_id(&mut self, body: Body<'_>, my_body: u32, loop_depth: u32) -> u32 {
+        let mut cur_body = my_body;
         let shift = if loop_depth > 6 { 6 } else { loop_depth } * 3;
         let w = 1u64 << shift;
         let mut it = body;
         while let Some(stmt) = it.next() {
             match stmt {
                 Statement::Assign(dst, rv) => {
+                    // Flushes before reading operands for Intrinsic and 128-bit ops.
+                    if rv_may_flush(&rv) {
+                        cur_body = self.next_body_id;
+                        self.next_body_id += 1;
+                    }
                     // Reads strictly BEFORE def so `x = x + 1` marks `x` as non-temp.
-                    self.use_rvalue(&rv, my_body, w);
-                    self.record_def(dst, my_body, w);
+                    self.use_rvalue(&rv, cur_body, w);
+                    self.record_def(dst, cur_body, w);
                 }
                 Statement::Store(place, op) => {
-                    self.use_place(&place, my_body, w);
-                    self.use_op(op, my_body, w);
+                    self.use_place(&place, cur_body, w);
+                    self.use_op(op, cur_body, w);
                 }
                 Statement::Vector(dst, vop) => {
+                    // lower.rt flushes all caches BEFORE emit_vector reads operands.
+                    cur_body = self.next_body_id;
+                    self.next_body_id += 1;
                     match vop {
                         VectorOp::EachLane(rv) | VectorOp::AllOnesIf(rv) => {
-                            self.use_rvalue(&rv, my_body, w);
+                            self.use_rvalue(&rv, cur_body, w);
                         }
                         VectorOp::LaneIndices => {}
                         VectorOp::Select(mask, a, b) => {
-                            self.use_mask(mask, my_body, w);
-                            self.use_op(a, my_body, w);
-                            self.use_op(b, my_body, w);
+                            self.use_mask(mask, cur_body, w);
+                            self.use_op(a, cur_body, w);
+                            self.use_op(b, cur_body, w);
                             self.disqualify_op(a);
                             self.disqualify_op(b);
                         }
@@ -491,94 +592,126 @@ impl UseScan {
                         | VectorOp::Shuffle(a, b, _)
                         | VectorOp::Swizzle(_, a, b)
                         | VectorOp::Sha256Rounds(a, b) => {
-                            self.use_op(a, my_body, w);
-                            self.use_op(b, my_body, w);
+                            self.use_op(a, cur_body, w);
+                            self.use_op(b, cur_body, w);
                             self.disqualify_op(a);
                             self.disqualify_op(b);
                         }
                         VectorOp::SetLane(v, idx, val) | VectorOp::ShuffleBy(v, idx, val) => {
-                            self.use_op(v, my_body, w);
-                            self.use_op(idx, my_body, w);
-                            self.use_op(val, my_body, w);
+                            self.use_op(v, cur_body, w);
+                            self.use_op(idx, cur_body, w);
+                            self.use_op(val, cur_body, w);
                             self.disqualify_op(v);
                             self.disqualify_op(idx);
                             self.disqualify_op(val);
                         }
-                        VectorOp::ToBools(mask) => self.use_mask(mask, my_body, w),
+                        VectorOp::ToBools(mask) => self.use_mask(mask, cur_body, w),
                         VectorOp::ToBitmask(a)
                         | VectorOp::FromArray(a)
                         | VectorOp::ToArray(a)
                         | VectorOp::Reinterpret(a)
                         | VectorOp::Sha256Schedule(a) => {
-                            self.use_op(a, my_body, w);
+                            self.use_op(a, cur_body, w);
                             self.disqualify_op(a);
                         }
                         VectorOp::MaskedLoad(mask, ptr, fb)
                         | VectorOp::Gather(mask, ptr, fb)
                         | VectorOp::MaskedStore(mask, ptr, fb)
                         | VectorOp::Scatter(mask, ptr, fb) => {
-                            self.use_mask(mask, my_body, w);
-                            self.use_op(ptr, my_body, w);
-                            self.use_op(fb, my_body, w);
+                            self.use_mask(mask, cur_body, w);
+                            self.use_op(ptr, cur_body, w);
+                            self.use_op(fb, cur_body, w);
                             self.disqualify_op(ptr);
                             self.disqualify_op(fb);
                         }
                     }
-                    self.record_def(dst, my_body, w);
+                    self.record_def(dst, cur_body, w);
                 }
                 Statement::Bulk(dst, _, ops) => {
+                    // lower.rt flushes all caches BEFORE emit_bulk reads operands.
+                    cur_body = self.next_body_id;
+                    self.next_body_id += 1;
                     let mut oit = ops;
                     while let Some(op) = oit.next() {
-                        self.use_op(op, my_body, w);
+                        self.use_op(op, cur_body, w);
                     }
-                    self.record_def(dst, my_body, w);
+                    self.record_def(dst, cur_body, w);
                 }
                 Statement::Call(dst, fref, ops) => {
-                    self.use_fn_ref(&fref, my_body, w);
+                    // lower.rt flushes all caches BEFORE emit_call reads operands.
+                    cur_body = self.next_body_id;
+                    self.next_body_id += 1;
+                    self.use_fn_ref(&fref, cur_body, w);
                     let mut oit = ops;
                     while let Some(op) = oit.next() {
-                        self.use_op(op, my_body, w);
+                        self.use_op(op, cur_body, w);
                     }
-                    self.record_def(dst, my_body, w);
+                    self.record_def(dst, cur_body, w);
                 }
                 Statement::ReadConstant(dst, g, _, _) => {
-                    self.use_generic_arg(g, my_body, w);
-                    self.record_def(dst, my_body, w);
+                    cur_body = self.next_body_id;
+                    self.next_body_id += 1;
+                    self.use_generic_arg(g, cur_body, w);
+                    self.record_def(dst, cur_body, w);
                 }
                 Statement::WithStorage(local, _, inner) => {
-                    self.record_def(local, my_body, w);
-                    self.scan_body(inner, loop_depth);
+                    self.record_def(local, cur_body, w);
+                    cur_body = self.scan_body_with_id(inner, cur_body, loop_depth);
                 }
                 Statement::WithWitness(op, _, _, _, inner) => {
-                    self.use_op(op, my_body, w);
-                    self.scan_body(inner, loop_depth);
+                    self.use_op(op, cur_body, w);
+                    cur_body = self.scan_body_with_id(inner, cur_body, loop_depth);
                 }
                 Statement::Cond(test, t, f) => {
-                    self.use_op(test, my_body, w);
+                    self.use_op(test, cur_body, w);
+                    let cold_true = body_is_empty(f.clone()) && body_always_diverges(t.clone());
+                    let cold_false = body_is_empty(t.clone()) && body_always_diverges(f.clone());
                     self.scan_body(t, loop_depth);
                     self.scan_body(f, loop_depth);
+                    if !cold_true && !cold_false {
+                        cur_body = self.next_body_id;
+                        self.next_body_id += 1;
+                    }
                 }
                 Statement::Switch(test, arms, otherwise) => {
-                    self.use_op(test, my_body, w);
+                    self.use_op(test, cur_body, w);
                     self.scan_body(otherwise, loop_depth);
                     let mut ait = arms;
                     while let Some(arm) = ait.next() {
                         self.scan_body(arm.body, loop_depth);
                     }
+                    cur_body = self.next_body_id;
+                    self.next_body_id += 1;
                 }
                 Statement::Block(inner) => {
-                    self.scan_body(inner, loop_depth);
+                    if !body_exits_to_depth(inner.clone(), 0) {
+                        cur_body = self.scan_body_with_id(inner, cur_body, loop_depth);
+                    } else {
+                        self.scan_body(inner, loop_depth);
+                        cur_body = self.next_body_id;
+                        self.next_body_id += 1;
+                    }
                 }
                 Statement::Loop(inner) => {
                     self.scan_body(inner, loop_depth + 1);
+                    cur_body = self.next_body_id;
+                    self.next_body_id += 1;
                 }
-                Statement::Return(op) => self.use_op(op, my_body, w),
+                Statement::Return(op) => {
+                    self.use_op(op, cur_body, w);
+                    cur_body = self.next_body_id;
+                    self.next_body_id += 1;
+                }
                 Statement::Exit(_)
                 | Statement::Label(_)
                 | Statement::Abort(_)
-                | Statement::Unreachable => {}
+                | Statement::Unreachable => {
+                    cur_body = self.next_body_id;
+                    self.next_body_id += 1;
+                }
             }
         }
+        cur_body
     }
 }
 
@@ -760,6 +893,9 @@ pub fn compute_func_abi(
             }
             LocalHome::Gpr(_) | LocalHome::Fpr(_) => 0,
         };
+        let immutable = !scan.disqualified[li]
+            && ((li < params.len() && scan.def_count[li] == 0)
+                || (li >= params.len() && scan.def_count[li] == 1));
         locals.push(LocalSlot {
             ty: cty,
             size: sz,
@@ -767,6 +903,7 @@ pub fn compute_func_abi(
             fp_offset: fp_off,
             home,
             temp_uses: temp_uses[li],
+            immutable,
         });
         li += 1;
     }

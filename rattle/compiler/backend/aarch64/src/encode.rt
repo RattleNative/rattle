@@ -479,6 +479,14 @@ pub fn encode_inst(inst: Inst) -> u32 {
             let ftype = if is_f32 { 0u32 } else { 1u32 };
             0x1F00_0000 | (ftype << 22) | (dm.index() << 16) | (da.index() << 10) | (dn.index() << 5) | dd.index()
         }
+        Inst::LdrF { is_f32, dt, addr } => {
+            let size = if is_f32 { 2u32 } else { 3u32 };
+            enc_mem(size, 1, Reg { n: dt.n }, addr) | (1u32 << 26)
+        }
+        Inst::StrF { is_f32, dt, addr } => {
+            let size = if is_f32 { 2u32 } else { 3u32 };
+            enc_mem(size, 0, Reg { n: dt.n }, addr) | (1u32 << 26)
+        }
     }
 }
 

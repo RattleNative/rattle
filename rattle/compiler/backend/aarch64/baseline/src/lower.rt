@@ -5,8 +5,9 @@
 //! stack-homed locals, AAPCS64 frame alignment, and static/constant lowering.
 
 use crate::abi::{
-    align_up, compute_func_abi, compute_sig_abi, element_ty_of, is_signed_scalar, layout_of,
-    scalar_size, shape_of, FuncAbi, LocalHome, LocalSlot, PassMode, ReturnMode, MAX_REG_ARGS,
+    align_up, body_always_diverges, body_exits_to_depth, body_is_empty, compute_func_abi,
+    compute_sig_abi, element_ty_of, is_signed_scalar, layout_of, scalar_size, shape_of, FuncAbi,
+    LocalHome, LocalSlot, PassMode, ReturnMode, MAX_REG_ARGS,
 };
 use crate::runtime::{alloc_runtime, emit_entry, emit_helpers, Runtime, RuntimeImports};
 use aarch64::inst::{
@@ -1006,6 +1007,22 @@ fn exclusive_size(size: u64) -> u8 {
 // ---------------------------------------------------------------------------
 
 #[derive(Drop)]
+struct CacheSnapshot {
+    fp_cache_local: [Option<Local>; 16],
+    fp_cache_f32: [bool; 16],
+    fp_cache_dirty: [bool; 16],
+    fp_cache_dead: [bool; 16],
+    fp_cache_clock: usize,
+    gpr_cache_local: [Option<Local>; 8],
+    gpr_cache_dirty: [bool; 8],
+    gpr_cache_dead: [bool; 8],
+    gpr_cache_clock: usize,
+    alias_dst: [Option<Local>; 16],
+    alias_src: [Local; 16],
+    rem_temp_uses: Vec<u32>,
+}
+
+#[derive(Drop)]
 struct FnCtx<'u, 't, 's> {
     st: &'s mut ProgramState<'u, 't>,
     env: Environment,
@@ -1024,6 +1041,8 @@ struct FnCtx<'u, 't, 's> {
     gpr_cache_dirty: [bool; 8],
     gpr_cache_dead: [bool; 8],
     gpr_cache_clock: usize,
+    alias_dst: [Option<Local>; 16],
+    alias_src: [Local; 16],
     rem_temp_uses: Vec<u32>,
 }
 
@@ -1097,9 +1116,160 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
         Ok(())
     }
 
+    fn resolve_alias(&self, mut l: Local) -> Local {
+        let mut hops = 0usize;
+        while hops < 16 {
+            let mut found = false;
+            let mut i = 0usize;
+            while i < 16 {
+                if let Some(d) = self.alias_dst[i] {
+                    if d == l {
+                        l = self.alias_src[i];
+                        found = true;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            if !found {
+                break;
+            }
+            hops += 1;
+        }
+        l
+    }
+
+    fn resolve_op(&self, op: Operand) -> Operand {
+        match op {
+            Operand::Copy(l) => Operand::Copy(self.resolve_alias(l)),
+            other => other,
+        }
+    }
+
+    fn invalidate_alias_dst(&mut self, dst: Local) {
+        let mut i = 0usize;
+        while i < 16 {
+            if let Some(d) = self.alias_dst[i] {
+                if d == dst {
+                    self.alias_dst[i] = None;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn try_record_copy_alias(&mut self, dst: Local, src: Local) -> Result<bool, String> {
+        let root = self.resolve_alias(src);
+        if dst == root {
+            return Ok(true);
+        }
+        let dst_slot = self.local_slot(dst)?;
+        if !matches!(dst_slot.home, LocalHome::Stack) || dst_slot.temp_uses == 0 {
+            return Ok(false);
+        }
+        let d_idx = dst as usize;
+        if d_idx >= self.rem_temp_uses.len() || self.rem_temp_uses[d_idx] == 0 {
+            return Ok(false);
+        }
+        let root_slot = self.local_slot(root)?;
+        if !root_slot.immutable || dst_slot.size != root_slot.size {
+            return Ok(false);
+        }
+        let same_float = self.is_scalar_float(dst_slot.ty, dst_slot.size)
+            && self.is_scalar_float(root_slot.ty, root_slot.size);
+        let same_gpr = self.is_scalar_gpr(dst_slot.ty, dst_slot.size)
+            && self.is_scalar_gpr(root_slot.ty, root_slot.size)
+            && is_signed_scalar(self.st.types, dst_slot.ty)
+                == is_signed_scalar(self.st.types, root_slot.ty);
+        if !same_float && !same_gpr {
+            return Ok(false);
+        }
+        let mut picked: Option<usize> = None;
+        let mut i = 0usize;
+        while i < 16 {
+            if let Some(d) = self.alias_dst[i] {
+                if d == dst {
+                    picked = Some(i);
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if picked.is_none() {
+            let mut j = 0usize;
+            while j < 16 {
+                if self.alias_dst[j].is_none() {
+                    picked = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+        }
+        let Some(slot_idx) = picked else {
+            return Ok(false);
+        };
+        let dst_uses = self.rem_temp_uses[d_idx];
+        let r_idx = root as usize;
+        if r_idx < self.rem_temp_uses.len() && self.rem_temp_uses[r_idx] > 0 {
+            self.rem_temp_uses[r_idx] = self.rem_temp_uses[r_idx]
+                .saturating_sub(1)
+                .saturating_add(dst_uses);
+        }
+        self.rem_temp_uses[d_idx] = 0;
+        self.invalidate_fp_cache_local(dst);
+        self.invalidate_gpr_cache_local(dst);
+        self.alias_dst[slot_idx] = Some(dst);
+        self.alias_src[slot_idx] = root;
+        Ok(true)
+    }
+
+    fn snapshot_caches(&self) -> CacheSnapshot {
+        let mut uses = Vec::with_capacity(self.rem_temp_uses.len());
+        let mut i = 0usize;
+        while i < self.rem_temp_uses.len() {
+            uses.push(self.rem_temp_uses[i]);
+            i += 1;
+        }
+        CacheSnapshot {
+            fp_cache_local: self.fp_cache_local,
+            fp_cache_f32: self.fp_cache_f32,
+            fp_cache_dirty: self.fp_cache_dirty,
+            fp_cache_dead: self.fp_cache_dead,
+            fp_cache_clock: self.fp_cache_clock,
+            gpr_cache_local: self.gpr_cache_local,
+            gpr_cache_dirty: self.gpr_cache_dirty,
+            gpr_cache_dead: self.gpr_cache_dead,
+            gpr_cache_clock: self.gpr_cache_clock,
+            alias_dst: self.alias_dst,
+            alias_src: self.alias_src,
+            rem_temp_uses: uses,
+        }
+    }
+
+    fn restore_caches(&mut self, snap: CacheSnapshot) {
+        self.fp_cache_local = snap.fp_cache_local;
+        self.fp_cache_f32 = snap.fp_cache_f32;
+        self.fp_cache_dirty = snap.fp_cache_dirty;
+        self.fp_cache_dead = snap.fp_cache_dead;
+        self.fp_cache_clock = snap.fp_cache_clock;
+        self.gpr_cache_local = snap.gpr_cache_local;
+        self.gpr_cache_dirty = snap.gpr_cache_dirty;
+        self.gpr_cache_dead = snap.gpr_cache_dead;
+        self.gpr_cache_clock = snap.gpr_cache_clock;
+        self.alias_dst = snap.alias_dst;
+        self.alias_src = snap.alias_src;
+        let mut i = 0usize;
+        while i < snap.rem_temp_uses.len() && i < self.rem_temp_uses.len() {
+            self.rem_temp_uses[i] = snap.rem_temp_uses[i];
+            i += 1;
+        }
+    }
+
     fn flush_all_caches(&mut self) -> Result<(), String> {
         self.flush_fp_cache()?;
-        self.flush_gpr_cache()
+        self.flush_gpr_cache()?;
+        self.alias_dst = [None; 16];
+        Ok(())
     }
 
     fn clear_all_caches(&mut self) {
@@ -1117,6 +1287,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
             self.gpr_cache_dead[g] = false;
             g += 1;
         }
+        self.alias_dst = [None; 16];
     }
 
     fn consume_gpr_cache_read(&mut self, k: usize, local: Local) {
@@ -1131,6 +1302,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
     }
 
     fn alloc_gpr_cache(&mut self, dst: Local, avoid1: Reg, avoid2: Reg) -> Result<Reg, String> {
+        self.invalidate_alias_dst(dst);
         if let Some(k) = self.find_gpr_cache(dst) {
             self.gpr_cache_dirty[k] = true;
             self.gpr_cache_dead[k] = false;
@@ -1259,18 +1431,68 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
         emit_store_scalar(&mut self.st.asm, rs, X16, slot.size);
     }
 
+    fn store_fpr_to_stack_only(&mut self, dn: DReg, is_f32: bool, slot: LocalSlot) {
+        if slot.size == 0 {
+            return;
+        }
+        let sz = if is_f32 { 4u64 } else { 8u64 };
+        if slot.fp_offset <= 256 && slot.size == sz {
+            let mem = MemAddr::Unscaled { base: FP, offset: -(slot.fp_offset as i16) };
+            self.st.asm.emit(Inst::StrF { is_f32, dt: dn, addr: mem });
+            return;
+        }
+        if self.sp_depth == 0
+            && self.abi.frame_size >= slot.fp_offset
+            && slot.size == sz
+            && (self.abi.frame_size - slot.fp_offset) % sz == 0
+            && (self.abi.frame_size - slot.fp_offset) / sz <= 4095
+        {
+            let sp_off = (self.abi.frame_size - slot.fp_offset) as u32;
+            let mem = MemAddr::UnsignedOffset { base: SP, offset: sp_off };
+            self.st.asm.emit(Inst::StrF { is_f32, dt: dn, addr: mem });
+            return;
+        }
+        emit_fp_rel_addr(&mut self.st.asm, X16, slot.fp_offset);
+        self.st.asm.emit(Inst::StrF {
+            is_f32,
+            dt: dn,
+            addr: MemAddr::UnsignedOffset { base: X16, offset: 0 },
+        });
+    }
+
+    fn load_fpr_from_stack_only(&mut self, dd: DReg, is_f32: bool, slot: LocalSlot) {
+        let sz = if is_f32 { 4u64 } else { 8u64 };
+        if slot.fp_offset <= 256 && slot.size == sz {
+            let mem = MemAddr::Unscaled { base: FP, offset: -(slot.fp_offset as i16) };
+            self.st.asm.emit(Inst::LdrF { is_f32, dt: dd, addr: mem });
+            return;
+        }
+        if self.sp_depth == 0
+            && self.abi.frame_size >= slot.fp_offset
+            && slot.size == sz
+            && (self.abi.frame_size - slot.fp_offset) % sz == 0
+            && (self.abi.frame_size - slot.fp_offset) / sz <= 4095
+        {
+            let sp_off = (self.abi.frame_size - slot.fp_offset) as u32;
+            let mem = MemAddr::UnsignedOffset { base: SP, offset: sp_off };
+            self.st.asm.emit(Inst::LdrF { is_f32, dt: dd, addr: mem });
+            return;
+        }
+        emit_fp_rel_addr(&mut self.st.asm, X16, slot.fp_offset);
+        self.st.asm.emit(Inst::LdrF {
+            is_f32,
+            dt: dd,
+            addr: MemAddr::UnsignedOffset { base: X16, offset: 0 },
+        });
+    }
+
     fn flush_fp_cache_slot(&mut self, k: usize) -> Result<(), String> {
         if let Some(l) = self.fp_cache_local[k] {
             if self.fp_cache_dirty[k] && !self.fp_cache_dead[k] {
                 let slot = self.local_slot(l)?;
                 let d = fp_cache_reg(k);
-                // Uses only X12 and X16, preserving X0..X11.
-                if self.fp_cache_f32[k] {
-                    self.st.asm.emit(Inst::FmovToGpr32 { rd: X12, dn: d });
-                } else {
-                    self.st.asm.emit(Inst::FmovToGpr { rd: X12, dn: d });
-                }
-                self.store_scalar_to_stack_only(X12, slot);
+                // Direct FP store only touches X16/X17, preserving X0..X15.
+                self.store_fpr_to_stack_only(d, self.fp_cache_f32[k], slot);
             }
             self.fp_cache_local[k] = None;
             self.fp_cache_dirty[k] = false;
@@ -1309,6 +1531,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
         avoid2: DReg,
         avoid3: DReg,
     ) -> Result<DReg, String> {
+        self.invalidate_alias_dst(dst);
         if let Some(k) = self.find_fp_cache(dst) {
             self.fp_cache_f32[k] = is_f32;
             self.fp_cache_dirty[k] = true;
@@ -1420,6 +1643,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
     }
 
     fn local_if_gpr(&self, op: Operand) -> Option<Reg> {
+        let op = self.resolve_op(op);
         match op {
             Operand::Copy(l) => {
                 let idx = l as usize;
@@ -1434,7 +1658,27 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
         }
     }
 
+    fn read_cond_reg(&mut self, test: Operand) -> Result<Reg, String> {
+        let test = self.resolve_op(test);
+        if let Operand::Copy(l) = test {
+            let slot = self.local_slot(l)?;
+            if let LocalHome::Gpr(k) = slot.home {
+                return Ok(gpr_home_reg(k));
+            }
+            if matches!(slot.home, LocalHome::Stack) {
+                if let Some(k) = self.find_gpr_cache(l) {
+                    let r = gpr_cache_reg(k);
+                    self.consume_gpr_cache_read(k, l);
+                    return Ok(r);
+                }
+            }
+        }
+        self.load_operand_scalar(X9, test)?;
+        Ok(X9)
+    }
+
     fn operand_in_fpr(&mut self, scratch: DReg, is_f32: bool, op: Operand) -> Result<DReg, String> {
+        let op = self.resolve_op(op);
         if let Operand::Copy(l) = op {
             let slot = self.local_slot(l)?;
             if let LocalHome::Fpr(k) = slot.home {
@@ -1448,6 +1692,39 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                     return Ok(fp_cache_reg(k));
                 }
             }
+            if let LocalHome::Gpr(gk) = slot.home {
+                let r = gpr_home_reg(gk);
+                if is_f32 {
+                    self.st.asm.emit(Inst::FmovFromGpr32 { dd: scratch, rn: r });
+                } else {
+                    self.st.asm.emit(Inst::FmovFromGpr { dd: scratch, rn: r });
+                }
+                return Ok(scratch);
+            }
+            if matches!(slot.home, LocalHome::Stack) {
+                if let Some(gk) = self.find_gpr_cache(l) {
+                    let r = gpr_cache_reg(gk);
+                    if is_f32 {
+                        self.st.asm.emit(Inst::FmovFromGpr32 { dd: scratch, rn: r });
+                    } else {
+                        self.st.asm.emit(Inst::FmovFromGpr { dd: scratch, rn: r });
+                    }
+                    self.consume_gpr_cache_read(gk, l);
+                    return Ok(scratch);
+                }
+                if (slot.size == 4) == is_f32 {
+                    self.load_fpr_from_stack_only(scratch, is_f32, slot);
+                    return Ok(scratch);
+                }
+            }
+        }
+        if matches!(op, Operand::Constant(_, 0) | Operand::WideConstant(_, 0)) {
+            if is_f32 {
+                self.st.asm.emit(Inst::FmovFromGpr32 { dd: scratch, rn: XZR });
+            } else {
+                self.st.asm.emit(Inst::FmovFromGpr { dd: scratch, rn: XZR });
+            }
+            return Ok(scratch);
         }
         self.load_operand_scalar(X9, op)?;
         if is_f32 {
@@ -1465,6 +1742,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
         signed: bool,
         op: Operand,
     ) -> Result<Reg, String> {
+        let op = self.resolve_op(op);
         if let Operand::Copy(l) = op {
             let slot = self.local_slot(l)?;
             if let LocalHome::Gpr(k) = slot.home {
@@ -1520,6 +1798,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
     }
 
     fn load_operand_scalar(&mut self, rd: Reg, op: Operand) -> Result<Concrete, String> {
+        let op = self.resolve_op(op);
         match op {
             Operand::Copy(local) => {
                 let slot = self.local_slot(local)?;
@@ -1606,6 +1885,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
 
     /// Store operand value into `[dst_addr]` (size = `layout(ty).size`).
     fn store_operand_to_addr(&mut self, dst_addr: Reg, op: Operand) -> Result<(), String> {
+        let op = self.resolve_op(op);
         match op {
             Operand::Copy(local) => {
                 let slot = self.local_slot(local)?;
@@ -1618,24 +1898,24 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                         return Ok(());
                     }
                     LocalHome::Fpr(k) => {
-                        if slot.size == 4 {
-                            self.st.asm.emit(Inst::FmovToGpr32 { rd: X10, dn: fpr_home_reg(k) });
-                        } else {
-                            self.st.asm.emit(Inst::FmovToGpr { rd: X10, dn: fpr_home_reg(k) });
-                        }
-                        emit_store_scalar(&mut self.st.asm, X10, dst_addr, slot.size);
+                        let is_f32 = slot.size == 4;
+                        self.st.asm.emit(Inst::StrF {
+                            is_f32,
+                            dt: fpr_home_reg(k),
+                            addr: MemAddr::UnsignedOffset { base: dst_addr, offset: 0 },
+                        });
                         return Ok(());
                     }
                     LocalHome::Stack => {
                         if let Some(k) = self.find_fp_cache(local) {
                             let d = fp_cache_reg(k);
-                            if self.fp_cache_f32[k] {
-                                self.st.asm.emit(Inst::FmovToGpr32 { rd: X10, dn: d });
-                            } else {
-                                self.st.asm.emit(Inst::FmovToGpr { rd: X10, dn: d });
-                            }
+                            let is_f32 = self.fp_cache_f32[k];
+                            self.st.asm.emit(Inst::StrF {
+                                is_f32,
+                                dt: d,
+                                addr: MemAddr::UnsignedOffset { base: dst_addr, offset: 0 },
+                            });
                             self.consume_fp_cache_read(k, local);
-                            emit_store_scalar(&mut self.st.asm, X10, dst_addr, slot.size);
                             return Ok(());
                         }
                         if let Some(k) = self.find_gpr_cache(local) {
@@ -1701,6 +1981,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
     }
 
     fn load_operand_pair(&mut self, lo: Reg, hi: Reg, op: Operand) -> Result<Concrete, String> {
+        let op = self.resolve_op(op);
         match op {
             Operand::Copy(local) => {
                 let slot = self.local_slot(local)?;
@@ -1807,6 +2088,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
     }
 
     fn store_scalar_to_local(&mut self, rs: Reg, local: Local) -> Result<(), String> {
+        self.invalidate_alias_dst(local);
         let slot = self.local_slot(local)?;
         if slot.size == 0 {
             return Ok(());
@@ -1901,17 +2183,71 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                     let elem_lay = layout_of(self.st.types, elem_ty)?;
                     let elem_size = elem_lay.size();
                     if elem_size > 0 {
-                        // Preserve `rd` if caller passed something other than X9; save rd in X15 if needed.
-                        self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X15, rm: rd });
-                        self.load_operand_scalar(X9, idx_op)?;
-                        self.st.asm.mov_imm64(X10, elem_size);
-                        self.st.asm.emit(Inst::Madd {
-                            width: Width::W64,
-                            rd,
-                            rn: X9,
-                            rm: X10,
-                            ra: X15,
-                        });
+                        let idx_op = self.resolve_op(idx_op);
+                        if let Operand::Constant(_, c) = idx_op {
+                            emit_add_imm_u64(&mut self.st.asm, rd, rd, c.wrapping_mul(elem_size), X16);
+                        } else {
+                            let idx_reg = match idx_op {
+                                Operand::Copy(il) => {
+                                    let islot = self.local_slot(il)?;
+                                    let mut picked: Option<Reg> = None;
+                                    if let LocalHome::Gpr(k) = islot.home {
+                                        let r = gpr_home_reg(k);
+                                        if r != rd {
+                                            picked = Some(r);
+                                        }
+                                    } else if matches!(islot.home, LocalHome::Stack) {
+                                        if let Some(k) = self.find_gpr_cache(il) {
+                                            let r = gpr_cache_reg(k);
+                                            if r != rd {
+                                                self.consume_gpr_cache_read(k, il);
+                                                picked = Some(r);
+                                            }
+                                        }
+                                    }
+                                    match picked {
+                                        Some(r) => r,
+                                        None => {
+                                            self.load_operand_scalar(X11, idx_op)?;
+                                            X11
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    self.load_operand_scalar(X11, idx_op)?;
+                                    X11
+                                }
+                            };
+                            let p2_shift = match elem_size {
+                                1 => Some(0u8),
+                                2 => Some(1u8),
+                                4 => Some(2u8),
+                                8 => Some(3u8),
+                                16 => Some(4u8),
+                                32 => Some(5u8),
+                                64 => Some(6u8),
+                                _ => None,
+                            };
+                            if let Some(sh) = p2_shift {
+                                self.st.asm.emit(Inst::AddReg {
+                                    width: Width::W64,
+                                    rd,
+                                    rn: rd,
+                                    rm: idx_reg,
+                                    shift: Shift::Lsl,
+                                    amount: sh,
+                                });
+                            } else {
+                                self.st.asm.mov_imm64(X12, elem_size);
+                                self.st.asm.emit(Inst::Madd {
+                                    width: Width::W64,
+                                    rd,
+                                    rn: idx_reg,
+                                    rm: X12,
+                                    ra: rd,
+                                });
+                            }
+                        }
                     }
                     cur_ty = elem_ty;
                 }
@@ -1919,16 +2255,71 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                     let cur_lay = layout_of(self.st.types, cur_ty)?;
                     let step_size = cur_lay.size();
                     if step_size > 0 {
-                        self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X15, rm: rd });
-                        self.load_operand_scalar(X9, idx_op)?;
-                        self.st.asm.mov_imm64(X10, step_size);
-                        self.st.asm.emit(Inst::Madd {
-                            width: Width::W64,
-                            rd,
-                            rn: X9,
-                            rm: X10,
-                            ra: X15,
-                        });
+                        let idx_op = self.resolve_op(idx_op);
+                        if let Operand::Constant(_, c) = idx_op {
+                            emit_add_imm_u64(&mut self.st.asm, rd, rd, c.wrapping_mul(step_size), X16);
+                        } else {
+                            let idx_reg = match idx_op {
+                                Operand::Copy(il) => {
+                                    let islot = self.local_slot(il)?;
+                                    let mut picked: Option<Reg> = None;
+                                    if let LocalHome::Gpr(k) = islot.home {
+                                        let r = gpr_home_reg(k);
+                                        if r != rd {
+                                            picked = Some(r);
+                                        }
+                                    } else if matches!(islot.home, LocalHome::Stack) {
+                                        if let Some(k) = self.find_gpr_cache(il) {
+                                            let r = gpr_cache_reg(k);
+                                            if r != rd {
+                                                self.consume_gpr_cache_read(k, il);
+                                                picked = Some(r);
+                                            }
+                                        }
+                                    }
+                                    match picked {
+                                        Some(r) => r,
+                                        None => {
+                                            self.load_operand_scalar(X11, idx_op)?;
+                                            X11
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    self.load_operand_scalar(X11, idx_op)?;
+                                    X11
+                                }
+                            };
+                            let p2_shift = match step_size {
+                                1 => Some(0u8),
+                                2 => Some(1u8),
+                                4 => Some(2u8),
+                                8 => Some(3u8),
+                                16 => Some(4u8),
+                                32 => Some(5u8),
+                                64 => Some(6u8),
+                                _ => None,
+                            };
+                            if let Some(sh) = p2_shift {
+                                self.st.asm.emit(Inst::AddReg {
+                                    width: Width::W64,
+                                    rd,
+                                    rn: rd,
+                                    rm: idx_reg,
+                                    shift: Shift::Lsl,
+                                    amount: sh,
+                                });
+                            } else {
+                                self.st.asm.mov_imm64(X12, step_size);
+                                self.st.asm.emit(Inst::Madd {
+                                    width: Width::W64,
+                                    rd,
+                                    rn: idx_reg,
+                                    rm: X12,
+                                    ra: rd,
+                                });
+                            }
+                        }
                     }
                 }
                 Projection::Unaligned => {}
@@ -2262,11 +2653,16 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
         }
     }
 
-    fn emit_body(&mut self, body: Body<'u>) -> Result<(), String> {
+    fn emit_body_linear(&mut self, body: Body<'u>) -> Result<(), String> {
         let mut it = body;
         while let Some(stmt) = it.next() {
             self.emit_stmt(stmt)?;
         }
+        Ok(())
+    }
+
+    fn emit_body(&mut self, body: Body<'u>) -> Result<(), String> {
+        self.emit_body_linear(body)?;
         self.flush_all_caches()?;
         Ok(())
     }
@@ -2287,7 +2683,6 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 self.emit_call(dst, callee, args)
             }
             Statement::WithStorage(local, ty, inner) => {
-                self.flush_all_caches()?;
                 let idx = self.next_storage;
                 self.next_storage += 1;
                 if idx >= self.abi.storage_slots.len() {
@@ -2303,21 +2698,51 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                         storage.size
                     ));
                 }
-                emit_fp_rel_addr(&mut self.st.asm, X9, storage.fp_offset);
-                self.store_scalar_to_local(X9, local)?;
-                self.emit_body(inner)
+                let dst_slot = self.local_slot(local)?;
+                let dst_is_gpr = matches!(dst_slot.home, LocalHome::Gpr(_))
+                    || (matches!(dst_slot.home, LocalHome::Stack)
+                        && self.is_scalar_gpr(dst_slot.ty, dst_slot.size));
+                if dst_is_gpr {
+                    self.invalidate_fp_cache_local(local);
+                    let rd = self.dst_gpr_reg(local, XZR, XZR)?;
+                    emit_fp_rel_addr(&mut self.st.asm, rd, storage.fp_offset);
+                } else {
+                    emit_fp_rel_addr(&mut self.st.asm, X9, storage.fp_offset);
+                    self.store_scalar_to_local(X9, local)?;
+                }
+                self.emit_body_linear(inner)
             }
             Statement::Cond(test, on_true, on_false) => {
+                let cold_true = body_is_empty(on_false.clone()) && body_always_diverges(on_true.clone());
+                let cold_false = body_is_empty(on_true.clone()) && body_always_diverges(on_false.clone());
+                if cold_true {
+                    let end_lbl = self.st.asm.new_label();
+                    let r = self.read_cond_reg(test)?;
+                    self.st.asm.cbz_label(Width::W64, r, end_lbl);
+                    let snap = self.snapshot_caches();
+                    self.flush_all_caches()?;
+                    self.emit_body_linear(on_true)?;
+                    self.clear_all_caches();
+                    self.st.asm.bind(end_lbl);
+                    self.restore_caches(snap);
+                    return Ok(());
+                }
+                if cold_false {
+                    let end_lbl = self.st.asm.new_label();
+                    let r = self.read_cond_reg(test)?;
+                    self.st.asm.cbnz_label(Width::W64, r, end_lbl);
+                    let snap = self.snapshot_caches();
+                    self.flush_all_caches()?;
+                    self.emit_body_linear(on_false)?;
+                    self.clear_all_caches();
+                    self.st.asm.bind(end_lbl);
+                    self.restore_caches(snap);
+                    return Ok(());
+                }
                 let else_lbl = self.st.asm.new_label();
                 let end_lbl = self.st.asm.new_label();
                 // Read test BEFORE flushing so dead condition temps never spill to stack.
-                let r = match self.local_if_gpr(test) {
-                    Some(gr) => gr,
-                    None => {
-                        self.load_operand_scalar(X9, test)?;
-                        X9
-                    }
-                };
+                let r = self.read_cond_reg(test)?;
                 self.flush_all_caches()?;
                 self.st.asm.cbz_label(Width::W64, r, else_lbl);
                 self.emit_body(on_true)?;
@@ -2329,13 +2754,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
             }
             Statement::Switch(test, arms, otherwise) => {
                 // Read test BEFORE flushing so dead scrutinee temps never spill to stack.
-                let r = match self.local_if_gpr(test) {
-                    Some(gr) => gr,
-                    None => {
-                        self.load_operand_scalar(X9, test)?;
-                        X9
-                    }
-                };
+                let r = self.read_cond_reg(test)?;
                 self.flush_all_caches()?;
                 let end_lbl = self.st.asm.new_label();
                 let mut arm_bodies = Vec::new();
@@ -2345,12 +2764,21 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                     let lbl = self.st.asm.new_label();
                     let mut kit = keys;
                     while let Some(k) = kit.next() {
-                        self.st.asm.mov_imm64(X10, k as u64);
-                        self.st.asm.emit(Inst::CmpReg {
-                            width: Width::W64,
-                            rn: r,
-                            rm: X10,
-                        });
+                        if (k as u64) <= 0xFFF {
+                            self.st.asm.emit(Inst::CmpImm {
+                                width: Width::W64,
+                                rn: r,
+                                imm12: k as u16,
+                                shift12: false,
+                            });
+                        } else {
+                            self.st.asm.mov_imm64(X10, k as u64);
+                            self.st.asm.emit(Inst::CmpReg {
+                                width: Width::W64,
+                                rn: r,
+                                rm: X10,
+                            });
+                        }
                         self.st.asm.b_cond_label(Cond::Eq, lbl);
                     }
                     arm_labels.push(lbl);
@@ -2370,11 +2798,14 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 Ok(())
             }
             Statement::Block(body) => {
-                self.flush_all_caches()?;
+                let has_exit = body_exits_to_depth(body.clone(), 0);
                 let end_lbl = self.st.asm.new_label();
                 self.scopes.push(ScopeEntry { label: end_lbl });
-                self.emit_body(body)?;
+                self.emit_body_linear(body)?;
                 let _ = self.scopes.pop();
+                if has_exit {
+                    self.flush_all_caches()?;
+                }
                 self.st.asm.bind(end_lbl);
                 Ok(())
             }
@@ -2450,12 +2881,12 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 Ok(())
             }
             Statement::Abort(_) => {
-                self.flush_all_caches()?;
+                self.clear_all_caches();
                 self.st.asm.emit(Inst::Brk { imm16: 1 });
                 Ok(())
             }
             Statement::Unreachable => {
-                self.flush_all_caches()?;
+                self.clear_all_caches();
                 self.st.asm.emit(Inst::Brk { imm16: 2 });
                 Ok(())
             }
@@ -2465,8 +2896,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 Ok(())
             }
             Statement::WithWitness(_, _, _, _, inner) => {
-                self.flush_all_caches()?;
-                self.emit_body(inner)
+                self.emit_body_linear(inner)
             }
             Statement::Vector(dst, vop) => {
                 self.flush_all_caches()?;
@@ -4352,14 +4782,34 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
         let dst_slot = self.local_slot(dst)?;
         match rv {
             Rvalue::Operand(op) => {
+                let op = self.resolve_op(op);
                 if dst_slot.size == 0 {
                     return Ok(());
                 }
                 if matches!(dst_slot.size, 1 | 2 | 4 | 8) {
+                    if let Operand::Copy(sl) = op {
+                        if self.try_record_copy_alias(dst, sl)? {
+                            return Ok(());
+                        }
+                    }
                     if matches!(op, Operand::Constant(_, 0)) {
+                        if matches!(dst_slot.home, LocalHome::Stack)
+                            && self.is_scalar_float(dst_slot.ty, dst_slot.size)
+                        {
+                            let is_f32 = dst_slot.size == 4;
+                            self.invalidate_gpr_cache_local(dst);
+                            let dd = self.alloc_fp_cache(dst, is_f32, D0, D0, D0)?;
+                            if is_f32 {
+                                self.st.asm.emit(Inst::FmovFromGpr32 { dd, rn: XZR });
+                            } else {
+                                self.st.asm.emit(Inst::FmovFromGpr { dd, rn: XZR });
+                            }
+                            return Ok(());
+                        }
                         return self.store_scalar_to_local(XZR, dst);
                     }
                     if let LocalHome::Gpr(dk) = dst_slot.home {
+                        self.invalidate_alias_dst(dst);
                         let dr = gpr_home_reg(dk);
                         match op {
                             Operand::Constant(_, bits) => {
@@ -4395,6 +4845,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                         }
                     }
                     if let LocalHome::Fpr(dk) = dst_slot.home {
+                        self.invalidate_alias_dst(dst);
                         if let Operand::Copy(sl) = op {
                             let sslot = self.local_slot(sl)?;
                             if let LocalHome::Fpr(sk) = sslot.home {
@@ -4443,6 +4894,32 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                                     if let LocalHome::Fpr(sk) = sslot.home {
                                         let dd = self.alloc_fp_cache(dst, is_f32, D0, D0, D0)?;
                                         self.st.asm.emit(Inst::FmovReg { dd, dn: fpr_home_reg(sk) });
+                                        return Ok(());
+                                    }
+                                    if matches!(sslot.home, LocalHome::Stack) {
+                                        if let Some(gk) = self.find_gpr_cache(sl) {
+                                            let r = gpr_cache_reg(gk);
+                                            let dd = self.alloc_fp_cache(dst, is_f32, D0, D0, D0)?;
+                                            if is_f32 {
+                                                self.st.asm.emit(Inst::FmovFromGpr32 { dd, rn: r });
+                                            } else {
+                                                self.st.asm.emit(Inst::FmovFromGpr { dd, rn: r });
+                                            }
+                                            self.consume_gpr_cache_read(gk, sl);
+                                            return Ok(());
+                                        }
+                                        let dd = self.alloc_fp_cache(dst, is_f32, D0, D0, D0)?;
+                                        self.load_fpr_from_stack_only(dd, is_f32, sslot);
+                                        return Ok(());
+                                    }
+                                    if let LocalHome::Gpr(gk) = sslot.home {
+                                        let r = gpr_home_reg(gk);
+                                        let dd = self.alloc_fp_cache(dst, is_f32, D0, D0, D0)?;
+                                        if is_f32 {
+                                            self.st.asm.emit(Inst::FmovFromGpr32 { dd, rn: r });
+                                        } else {
+                                            self.st.asm.emit(Inst::FmovFromGpr { dd, rn: r });
+                                        }
                                         return Ok(());
                                     }
                                 }
@@ -4549,8 +5026,12 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                         && self.is_scalar_float(dst_slot.ty, dst_slot.size)
                         && (dst_slot.size == 4) == is_f32
                     {
+                        let a = self.resolve_op(a);
                         match a {
                             Operand::Copy(sl) => {
+                                if self.try_record_copy_alias(dst, sl)? {
+                                    return Ok(());
+                                }
                                 if sl == dst {
                                     return Ok(());
                                 }
@@ -4578,6 +5059,32 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                                     if let LocalHome::Fpr(sk) = sslot.home {
                                         let dd = self.alloc_fp_cache(dst, is_f32, D0, D0, D0)?;
                                         self.st.asm.emit(Inst::FmovReg { dd, dn: fpr_home_reg(sk) });
+                                        return Ok(());
+                                    }
+                                    if matches!(sslot.home, LocalHome::Stack) {
+                                        if let Some(gk) = self.find_gpr_cache(sl) {
+                                            let r = gpr_cache_reg(gk);
+                                            let dd = self.alloc_fp_cache(dst, is_f32, D0, D0, D0)?;
+                                            if is_f32 {
+                                                self.st.asm.emit(Inst::FmovFromGpr32 { dd, rn: r });
+                                            } else {
+                                                self.st.asm.emit(Inst::FmovFromGpr { dd, rn: r });
+                                            }
+                                            self.consume_gpr_cache_read(gk, sl);
+                                            return Ok(());
+                                        }
+                                        let dd = self.alloc_fp_cache(dst, is_f32, D0, D0, D0)?;
+                                        self.load_fpr_from_stack_only(dd, is_f32, sslot);
+                                        return Ok(());
+                                    }
+                                    if let LocalHome::Gpr(gk) = sslot.home {
+                                        let r = gpr_home_reg(gk);
+                                        let dd = self.alloc_fp_cache(dst, is_f32, D0, D0, D0)?;
+                                        if is_f32 {
+                                            self.st.asm.emit(Inst::FmovFromGpr32 { dd, rn: r });
+                                        } else {
+                                            self.st.asm.emit(Inst::FmovFromGpr { dd, rn: r });
+                                        }
                                         return Ok(());
                                     }
                                 }
@@ -4975,10 +5482,14 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 self.store_scalar_to_local(X9, dst)
             }
             Rvalue::ChooseBits(_fmt, op) => {
+                let op = self.resolve_op(op);
                 if self.is_scalar_float(dst_slot.ty, dst_slot.size) {
                     let is_f32 = dst_slot.size == 4;
                     if matches!(dst_slot.home, LocalHome::Stack) {
                         if let Operand::Copy(sl) = op {
+                            if self.try_record_copy_alias(dst, sl)? {
+                                return Ok(());
+                            }
                             if sl == dst {
                                 return Ok(());
                             }
@@ -5077,7 +5588,30 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 }
                 emit_add_imm_u64(&mut self.st.asm, X10, X10, off, X11);
                 if matches!(field_lay.size(), 1 | 2 | 4 | 8) && dst_slot.size == field_lay.size() {
+                    if matches!(dst_slot.home, LocalHome::Fpr(_))
+                        || (matches!(dst_slot.home, LocalHome::Stack)
+                            && self.is_scalar_float(dst_slot.ty, dst_slot.size))
+                    {
+                        let is_f32 = dst_slot.size == 4;
+                        self.invalidate_gpr_cache_local(dst);
+                        let dd = self.dst_fp_reg(dst, is_f32, D0, D0, D0)?;
+                        self.st.asm.emit(Inst::LdrF {
+                            is_f32,
+                            dt: dd,
+                            addr: MemAddr::UnsignedOffset { base: X10, offset: 0 },
+                        });
+                        return self.store_fpr_result(dd, is_f32, dst);
+                    }
                     let signed = is_signed_scalar(self.st.types, dst_slot.ty);
+                    let dst_is_gpr = matches!(dst_slot.home, LocalHome::Gpr(_))
+                        || (matches!(dst_slot.home, LocalHome::Stack)
+                            && self.is_scalar_gpr(dst_slot.ty, dst_slot.size));
+                    if dst_is_gpr {
+                        self.invalidate_fp_cache_local(dst);
+                        let rd = self.dst_gpr_reg(dst, X10, XZR)?;
+                        emit_load_scalar(&mut self.st.asm, rd, X10, field_lay.size(), signed);
+                        return Ok(());
+                    }
                     emit_load_scalar(&mut self.st.asm, X9, X10, field_lay.size(), signed);
                     self.store_scalar_to_local(X9, dst)
                 } else {
@@ -5109,7 +5643,30 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                     return Ok(());
                 }
                 if matches!(lay.size(), 1 | 2 | 4 | 8) && dst_slot.size == lay.size() {
+                    if matches!(dst_slot.home, LocalHome::Fpr(_))
+                        || (matches!(dst_slot.home, LocalHome::Stack)
+                            && self.is_scalar_float(dst_slot.ty, dst_slot.size))
+                    {
+                        let is_f32 = dst_slot.size == 4;
+                        self.invalidate_gpr_cache_local(dst);
+                        let dd = self.dst_fp_reg(dst, is_f32, D0, D0, D0)?;
+                        self.st.asm.emit(Inst::LdrF {
+                            is_f32,
+                            dt: dd,
+                            addr: MemAddr::UnsignedOffset { base: X10, offset: 0 },
+                        });
+                        return self.store_fpr_result(dd, is_f32, dst);
+                    }
                     let signed = is_signed_scalar(self.st.types, dst_slot.ty);
+                    let dst_is_gpr = matches!(dst_slot.home, LocalHome::Gpr(_))
+                        || (matches!(dst_slot.home, LocalHome::Stack)
+                            && self.is_scalar_gpr(dst_slot.ty, dst_slot.size));
+                    if dst_is_gpr {
+                        self.invalidate_fp_cache_local(dst);
+                        let rd = self.dst_gpr_reg(dst, X10, XZR)?;
+                        emit_load_scalar(&mut self.st.asm, rd, X10, lay.size(), signed);
+                        return Ok(());
+                    }
                     emit_load_scalar(&mut self.st.asm, X9, X10, lay.size(), signed);
                     self.store_scalar_to_local(X9, dst)
                 } else {
@@ -5208,6 +5765,19 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
             }
             Rvalue::StaticPointer(id) => {
                 let (writable, off) = self.st.ensure_static(id)?;
+                let dst_is_gpr = matches!(dst_slot.home, LocalHome::Gpr(_))
+                    || (matches!(dst_slot.home, LocalHome::Stack)
+                        && self.is_scalar_gpr(dst_slot.ty, dst_slot.size));
+                if dst_is_gpr {
+                    self.invalidate_fp_cache_local(dst);
+                    let rd = self.dst_gpr_reg(dst, XZR, XZR)?;
+                    if writable {
+                        self.st.asm.load_data_addr(rd, off);
+                    } else {
+                        self.st.asm.load_rodata_addr(rd, off);
+                    }
+                    return Ok(());
+                }
                 if writable {
                     self.st.asm.load_data_addr(X9, off);
                 } else {
@@ -5941,6 +6511,22 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
             return self.emit_binary_128(dst, bop, signed, a, b);
         }
         let dst_slot = self.local_slot(dst)?;
+        if matches!(self.st.types.view(cty), View::Scalar(Ty::Bool))
+            && matches!(self.st.types.view(dst_slot.ty), View::Scalar(Ty::Bool))
+        {
+            let bool_src = match (bop, a, b) {
+                (BinaryOp::Ne, Operand::Copy(sl), Operand::Constant(_, 0))
+                | (BinaryOp::Ne, Operand::Constant(_, 0), Operand::Copy(sl))
+                | (BinaryOp::Eq, Operand::Copy(sl), Operand::Constant(_, 1))
+                | (BinaryOp::Eq, Operand::Constant(_, 1), Operand::Copy(sl)) => Some(sl),
+                _ => None,
+            };
+            if let Some(sl) = bool_src {
+                if self.try_record_copy_alias(dst, sl)? {
+                    return Ok(());
+                }
+            }
+        }
         let is_float = matches!(self.st.types.view(cty), View::Scalar(Ty::Float(_) | Ty::MaybeNan(_)));
         if is_float {
             let is_f32 = size == 4;
@@ -7526,6 +8112,8 @@ fn compile_units_inner(
             gpr_cache_dirty: [false; 8],
             gpr_cache_dead: [false; 8],
             gpr_cache_clock: 0,
+            alias_dst: [None; 16],
+            alias_src: [0; 16],
             rem_temp_uses,
         };
         ctx.emit_prologue();

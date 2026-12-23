@@ -315,4 +315,6 @@ pub enum Inst {
     Fcmp32 { dn: DReg, dm: DReg },
     Fminmax { dd: DReg, dn: DReg, dm: DReg, is_f32: bool, op: u8 },
     Fmadd { dd: DReg, dn: DReg, dm: DReg, da: DReg, is_f32: bool },
+    LdrF { is_f32: bool, dt: DReg, addr: MemAddr },
+    StrF { is_f32: bool, dt: DReg, addr: MemAddr },
 }
