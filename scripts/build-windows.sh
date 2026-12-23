@@ -4,6 +4,8 @@
 #
 # Reproducible build script for the pure-native Windows x86-64 Rattle toolchain
 # (rattle.exe + antt_facade.dll staging archive).
+# Includes unified `--target aarch64-macos` cross-compilation support via
+# `aarch64` and `aarch64_baseline` (zero LLVM, zero external linker/codesign).
 #
 # Prerequisites:
 #   - Host Linux x86-64 compiler at rattle/build/rattle
@@ -181,6 +183,8 @@ link_rattle_exe() {
         --output "$WIN_DEV/rattle.exe" \
         "${objs[@]}"
     ls -lh "$WIN_DEV/bootstrap" "$WIN_DEV/rattle.exe"
+    echo "  # Native Windows: rattle.exe build --unproved --target x86_64-windows ..."
+    echo "  # Cross to macOS: rattle.exe build --unproved --target aarch64-macos ..."
 }
 
 stage_antt_facade_dll() {

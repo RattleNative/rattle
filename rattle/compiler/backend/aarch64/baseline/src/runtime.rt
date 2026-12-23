@@ -75,6 +75,7 @@ pub struct RuntimeImports {
     pub getdirentries64: usize,
     pub nanosleep: usize,
     pub getpid: usize,
+    pub sysconf: usize,
 }
 
 /// Labels, GOT slots, and `__DATA` offsets for the ARM64 macOS runtime.
@@ -117,6 +118,7 @@ pub struct Runtime {
     pub lbl_sys_getdents64: Label,
     pub lbl_sys_nanosleep: Label,
     pub lbl_sys_getpid: Label,
+    pub lbl_sched_getaffinity: Label,
 }
 
 /// Allocate runtime labels (called before emitting `_start` or user functions).
@@ -160,6 +162,7 @@ pub fn alloc_runtime(
         lbl_sys_getdents64: asm.new_label(),
         lbl_sys_nanosleep: asm.new_label(),
         lbl_sys_getpid: asm.new_label(),
+        lbl_sched_getaffinity: asm.new_label(),
     }
 }
 
@@ -1364,4 +1367,63 @@ fn emit_syscall_wrappers(asm: &mut Assembler, rt: &Runtime) {
     emit_simple_syscall(asm, rt.lbl_sys_nanosleep, rt.imp.nanosleep, rt.lbl_darwin_errno);
     // _getpid() -> pid
     emit_simple_syscall(asm, rt.lbl_sys_getpid, rt.imp.getpid, rt.lbl_darwin_errno);
+
+    // rt_sched_getaffinity(pid: x0, size: x1, mask: x2) -> bytes written (i64)
+    // Calls Darwin _sysconf(58) (_SC_NPROCESSORS_ONLN) and sets bits 0..ncpu in mask.
+    while asm.offset() % 4 != 0 {
+        asm.emit(Inst::Nop);
+    }
+    asm.bind(rt.lbl_sched_getaffinity);
+    asm.emit(Inst::Stp { width: Width::W64, rt1: FP, rt2: LR, base: SP, offset: -16, mode: PairMode::PreIndex });
+    asm.emit(Inst::MovSp { width: Width::W64, rd: FP, rn: SP });
+    asm.emit(Inst::Stp { width: Width::W64, rt1: X19, rt2: X20, base: SP, offset: -16, mode: PairMode::PreIndex });
+    asm.emit(Inst::MovReg { width: Width::W64, rd: X19, rm: X1 }); // size (bytes)
+    asm.emit(Inst::MovReg { width: Width::W64, rd: X20, rm: X2 }); // mask ptr
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X0, imm16: 58, hw: 0 }); // _SC_NPROCESSORS_ONLN
+    asm.call_import(X16, rt.imp.sysconf);
+
+    let sg_ncpu_ok = asm.new_label();
+    let sg_clamped = asm.new_label();
+    let sg_loop = asm.new_label();
+    let sg_done = asm.new_label();
+
+    // If ncpu <= 0, default to 1.
+    asm.emit(Inst::CmpImm { width: Width::W64, rn: X0, imm12: 0, shift12: false });
+    asm.b_cond_label(Cond::Gt, sg_ncpu_ok);
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X0, imm16: 1, hw: 0 });
+    asm.bind(sg_ncpu_ok);
+
+    // Clamp ncpu to size * 8 (max_bits in X9).
+    asm.emit(Inst::LslImm { width: Width::W64, rd: X9, rn: X19, shift: 3 });
+    asm.emit(Inst::CmpReg { width: Width::W64, rn: X0, rm: X9 });
+    asm.b_cond_label(Cond::Le, sg_clamped);
+    asm.emit(Inst::MovReg { width: Width::W64, rd: X0, rm: X9 });
+    asm.bind(sg_clamped);
+
+    // Loop i (X10) in 0..ncpu (X0): mask[i >> 3] |= 1 << (i & 7).
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X10, imm16: 0, hw: 0 });
+    asm.cbz_label(Width::W64, X20, sg_done);
+    asm.bind(sg_loop);
+    asm.emit(Inst::CmpReg { width: Width::W64, rn: X10, rm: X0 });
+    asm.b_cond_label(Cond::Cs, sg_done);
+    asm.emit(Inst::LsrImm { width: Width::W64, rd: X11, rn: X10, shift: 3 }); // byte index
+    asm.emit(Inst::AddReg { width: Width::W64, rd: X11, rn: X20, rm: X11, shift: Shift::Lsl, amount: 0 });
+    asm.emit(Inst::Ldrb { rt: X12, addr: MemAddr::UnsignedOffset { base: X11, offset: 0 } });
+    // bit = X10 & 7 = X10 - ((X10 >> 3) << 3)
+    asm.emit(Inst::LsrImm { width: Width::W64, rd: X13, rn: X10, shift: 3 });
+    asm.emit(Inst::SubReg { width: Width::W64, rd: X13, rn: X10, rm: X13, shift: Shift::Lsl, amount: 3 });
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X9, imm16: 1, hw: 0 });
+    asm.emit(Inst::LslReg { width: Width::W64, rd: X9, rn: X9, rm: X13 });
+    asm.emit(Inst::OrrReg { width: Width::W64, rd: X12, rn: X12, rm: X9, shift: Shift::Lsl, amount: 0 });
+    asm.emit(Inst::Strb { rt: X12, addr: MemAddr::UnsignedOffset { base: X11, offset: 0 } });
+    asm.emit(Inst::AddImm { width: Width::W64, rd: X10, rn: X10, imm12: 1, shift12: false });
+    asm.b_label(sg_loop);
+
+    asm.bind(sg_done);
+    // Return (ncpu + 7) >> 3 in X0.
+    asm.emit(Inst::AddImm { width: Width::W64, rd: X0, rn: X0, imm12: 7, shift12: false });
+    asm.emit(Inst::LsrImm { width: Width::W64, rd: X0, rn: X0, shift: 3 });
+    asm.emit(Inst::Ldp { width: Width::W64, rt1: X19, rt2: X20, base: SP, offset: 16, mode: PairMode::PostIndex });
+    asm.emit(Inst::Ldp { width: Width::W64, rt1: FP, rt2: LR, base: SP, offset: 16, mode: PairMode::PostIndex });
+    asm.ret();
 }

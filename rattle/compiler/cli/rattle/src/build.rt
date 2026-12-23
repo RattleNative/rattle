@@ -22,7 +22,7 @@ mod whole;
 use crate::{bodies, config};
 use backend::Generator;
 use base::ItemId;
-use cli::arguments::Arguments;
+use cli::arguments::{Arguments, Level, Target};
 use cli::exports::Export;
 use cli::{disk, messages, steps, stored};
 use crates::Crate;
@@ -76,7 +76,12 @@ fn build_listed<'a>(
     started: &'a Started,
     most_threads: usize,
 ) -> Result<(), String> {
-    let schedule = Schedule::new(arguments.limits, arguments.effort(), arguments.level());
+    let schedule_level = if arguments.target == Target::Aarch64Macos {
+        Level::O3
+    } else {
+        arguments.level()
+    };
+    let schedule = Schedule::new(arguments.limits, arguments.effort(), schedule_level);
     let mut build = Build::new();
     if pool.threads() == 1 {
         build.add_in_turn(schedule, listed, pool)?;
@@ -84,6 +89,11 @@ fn build_listed<'a>(
         build.add_at_once(schedule, listed, pool, started, most_threads)?;
     }
     steps::check_versions(&build.versions)?;
+
+    if arguments.target == Target::Aarch64Macos {
+        whole::write_aarch64_macos(arguments, &build.bodies)?;
+        return note_unproved();
+    }
 
     match config::of(arguments).generator() {
         Generator::Baseline => link(arguments, joined(&build.own), build, pool)?,

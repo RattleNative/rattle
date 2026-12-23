@@ -20,6 +20,7 @@ rattle_binary(
     whole_program = True,
     deps = [
         "//compiler/antt",
+        "//compiler/backend/aarch64/baseline:aarch64_baseline",
         "//compiler/backend/abi/ffi/adapters",
         "//compiler/backend/abi/ffi/hosted",
         "//compiler/backend/abi/layout",

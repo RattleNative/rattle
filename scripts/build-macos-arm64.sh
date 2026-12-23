@@ -7,7 +7,9 @@
 #   1. Host cross-compiler `rattle-arm64` (from rattle/compiler/backend/aarch64/)
 #   2. Self-hosted native `rattle-arm64-mac` (56 crates)
 #   3. Native 76-crate `bootstrap-arm64` (no external codesign required)
-#   4. Native `rattle-mac` linked with `--dylib @loader_path/libantt_facade.dylib`
+#   4. Native `rattle-mac` (with unified `--target aarch64-macos` + `dyn` vtables
+#      + Darwin `_sysconf` `sched_getaffinity`) linked with
+#      `--dylib @loader_path/libantt_facade.dylib --shims <antt.shims>`
 #      plus staging archive for building `libantt_facade.dylib` via
 #      `rattle/bootstrap/mac-dylib/`.
 #
@@ -301,10 +303,17 @@ build_rattle_mac() {
     if [[ ! -d "$mir_dir" ]]; then
         emit_mir_closure "compiler/cli/rattle" "$mir_dir"
     fi
+    local shims_file="${SHIMS_FILE:-$RATTLE_DIR/build/stage2/antt.shims}"
+    if [[ ! -f "$shims_file" ]]; then
+        shims_file="$MAC_DEV/antt.shims"
+    fi
+    require_file "$shims_file"
     "$MAC_DEV/rattle-arm64" --crate-name rattle \
         --dylib "$DYLIB_PATH" \
+        --shims "$shims_file" \
         "$mir_dir"/*.mir "$MAC_DEV/rattle-mac"
     ls -lh "$MAC_DEV/rattle-mac"
+    echo "  # Usage: ./rattle-mac build --unproved --target aarch64-macos --crate-name app --output app ..."
 }
 
 stage_mac_dylib() {

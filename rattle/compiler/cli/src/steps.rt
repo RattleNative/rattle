@@ -207,6 +207,11 @@ pub fn link_inputs(
     inputs: Vec<Input>,
     pool: &Pool,
 ) -> Result<(), String> {
+    if arguments.target == Target::Aarch64Macos {
+        return Err(String::from(
+            "error: `--target aarch64-macos` is supported with `build --unproved` (or `rattle-arm64` from `.mir`), not x86-64 `link`",
+        ));
+    }
     if let Some(dll_name) = arguments.win_dll {
         if arguments.target != Target::X86_64Windows {
             return Err(String::from("error: `--win-dll` requires `--target x86_64-windows`"));

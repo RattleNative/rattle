@@ -86,6 +86,8 @@ options:
                             (default: 100 KiB)
   --threads COUNT           how many threads to use (default: 1, or for build, up to one per processor)
   --seed NUMBER             what decides the interpret step's choices, such as its schedule (default: 0)
+  --target TARGET           x86_64-linux (default), x86_64-windows, or aarch64-macos
+                            (`aarch64-macos` is supported with `build --unproved`)
 
 options of build, object and verdict, which by default make a dev build. That specializes generic
 code, inlines small functions and allocates registers, and compiles quickly:
@@ -183,6 +185,7 @@ pub enum Level {
 pub enum Target {
     X86_64Linux,
     X86_64Windows,
+    Aarch64Macos,
 }
 
 #[derive(Drop)]
@@ -446,6 +449,11 @@ impl<'a> Arguments<'a> {
         if self.is_incremental && !matches!(self.step, Step::Build) {
             return Err(String::from("error: only `build` takes `--incremental` or `--watch`"));
         }
+        if self.is_incremental && self.target == Target::Aarch64Macos {
+            return Err(String::from(
+                "error: `--target aarch64-macos` doesn't support `--incremental` or `--watch` yet",
+            ));
+        }
         Ok(())
     }
 
@@ -662,7 +670,10 @@ fn parse_target(value: &str) -> Result<Target, String> {
     match value {
         "x86_64-linux" => Ok(Target::X86_64Linux),
         "x86_64-windows" => Ok(Target::X86_64Windows),
-        _ => Err(format!("error: unknown target `{value}` (expected `x86_64-linux` or `x86_64-windows`)")),
+        "aarch64-macos" => Ok(Target::Aarch64Macos),
+        _ => Err(format!(
+            "error: unknown target `{value}` (expected `x86_64-linux`, `x86_64-windows`, or `aarch64-macos`)"
+        )),
     }
 }
 

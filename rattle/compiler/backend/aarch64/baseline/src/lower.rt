@@ -132,6 +132,7 @@ struct ProgramState<'u, 't> {
     tls_size: u64,
     text_fixups: Vec<TextFixup>,
     static_ptr_fixups: Vec<StaticPtrFixup>,
+    vtable_offsets: HashMap<Concrete, usize>,
 }
 
 impl<'u, 't> ProgramState<'u, 't> {
@@ -169,6 +170,82 @@ impl<'u, 't> ProgramState<'u, 't> {
         let reloc_idx = self.asm.load_text_addr(X16, 0);
         self.asm.emit(Inst::Blr { rn: X16 });
         self.text_fixups.push(TextFixup { reloc_idx, label: lbl });
+    }
+
+    fn ensure_vtable(&mut self, handle: Concrete) -> Result<usize, String> {
+        if let Some(off) = self.vtable_offsets.get(&handle) {
+            return Ok(*off);
+        }
+        // Header layout (32 bytes, 8-byte aligned):
+        //   [+0]  size (u64)
+        //   [+8]  align (u64)
+        //   [+16] parts_ptr (u64 -> array of sub-vtable pointers)
+        //   [+24] methods_ptr (u64 -> array of monomorphized function pointers)
+        let vtable_off = self.macho.add_data_zeroed(32, 8);
+        self.vtable_offsets.insert(handle, vtable_off);
+
+        let view = self.types.view(handle);
+        match view {
+            View::Witness(impl_id) => {
+                let (trait_id, part_count, method_count) = match self.types.declaration(impl_id) {
+                    Some(Declaration::Impl(imp)) => {
+                        (imp.trait_id, imp.parts.len(), imp.methods.len())
+                    }
+                    _ => return Err(format!("error: missing impl declaration for vtable {}", impl_id.to_bits())),
+                };
+                if part_count > 0 {
+                    let parts_arr_off = self.macho.add_data_zeroed(part_count * 8, 8);
+                    self.static_ptr_fixups.push(StaticPtrFixup {
+                        dst_data_off: vtable_off + 16,
+                        target: FixupTarget::Data(parts_arr_off),
+                        addend: 0,
+                    });
+                    let mut pi = 0usize;
+                    while pi < part_count {
+                        if let Ok(part_c) = self.types.part(handle, pi as u32) {
+                            let sub_off = self.ensure_vtable(part_c)?;
+                            self.static_ptr_fixups.push(StaticPtrFixup {
+                                dst_data_off: parts_arr_off + pi * 8,
+                                target: FixupTarget::Data(sub_off),
+                                addend: 0,
+                            });
+                        }
+                        pi += 1;
+                    }
+                }
+                if method_count > 0 {
+                    let methods_arr_off = self.macho.add_data_zeroed(method_count * 8, 8);
+                    self.static_ptr_fixups.push(StaticPtrFixup {
+                        dst_data_off: vtable_off + 24,
+                        target: FixupTarget::Data(methods_arr_off),
+                        addend: 0,
+                    });
+                    let mut mi = 0usize;
+                    while mi < method_count {
+                        if let Ok((func_id, all_args)) = self.types.method(handle, trait_id, mi as u32) {
+                            let param_count = self.lookup_function(func_id)?.generics.parameter_count as usize;
+                            if all_args.len() == param_count {
+                                let lbl = self.enqueue_instance(func_id, &all_args);
+                                self.static_ptr_fixups.push(StaticPtrFixup {
+                                    dst_data_off: methods_arr_off + mi * 8,
+                                    target: FixupTarget::Func(lbl),
+                                    addend: 0,
+                                });
+                            }
+                        }
+                        mi += 1;
+                    }
+                }
+            }
+            View::Const(_) => {}
+            _ => {
+                if let Ok(lay) = self.types.layout(handle) {
+                    self.macho.set_data_u64(vtable_off, lay.size());
+                    self.macho.set_data_u64(vtable_off + 8, lay.align());
+                }
+            }
+        }
+        Ok(vtable_off)
     }
 
     fn enqueue_instance(&mut self, id: ItemId, args: &[Concrete]) -> Label {
@@ -1279,22 +1356,77 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 Ok(CallTarget::Direct(lbl))
             }
             FunctionRef::Method(witness_arg, trait_id, method_idx, method_gen_args) => {
-                let witness = self.resolve_generic_arg(witness_arg)?;
-                let (func_id, mut all_args) = self
-                    .st
-                    .types
-                    .method(witness, trait_id, method_idx)
-                    .map_err(|_| String::from("error: failed to resolve trait method witness"))?;
-                let mut it = method_gen_args;
-                while let Some(ga) = it.next() {
-                    all_args.push(self.resolve_generic_arg(ga)?);
+                match witness_arg {
+                    GenericArg::Known(_) => {
+                        let witness = self.resolve_generic_arg(witness_arg)?;
+                        let (func_id, mut all_args) = self
+                            .st
+                            .types
+                            .method(witness, trait_id, method_idx)
+                            .map_err(|_| String::from("error: failed to resolve trait method witness"))?;
+                        let mut it = method_gen_args;
+                        while let Some(ga) = it.next() {
+                            all_args.push(self.resolve_generic_arg(ga)?);
+                        }
+                        let lbl = self.st.enqueue_instance(func_id, &all_args);
+                        Ok(CallTarget::Direct(lbl))
+                    }
+                    GenericArg::FromTable(_) | GenericArg::TablePart(_, _) => {
+                        if method_gen_args.len() != 0 {
+                            return Err(String::from("error: generic dynamic trait method call not yet supported"));
+                        }
+                        self.emit_load_table_ptr(X15, X14, witness_arg)?;
+                        self.st.asm.emit(Inst::Ldr {
+                            width: Width::W64,
+                            rt: X15,
+                            addr: MemAddr::UnsignedOffset { base: X15, offset: 24 },
+                        });
+                        emit_add_imm_u64(&mut self.st.asm, X15, X15, (method_idx as u64) * 8, X14);
+                        self.st.asm.emit(Inst::Ldr {
+                            width: Width::W64,
+                            rt: X15,
+                            addr: MemAddr::UnsignedOffset { base: X15, offset: 0 },
+                        });
+                        Ok(CallTarget::IndirectLocal)
+                    }
                 }
-                let lbl = self.st.enqueue_instance(func_id, &all_args);
-                Ok(CallTarget::Direct(lbl))
             }
             FunctionRef::Indirect(op) | FunctionRef::IndirectC(op) => {
                 self.load_operand_scalar(X15, op)?;
                 Ok(CallTarget::IndirectLocal)
+            }
+        }
+    }
+
+    fn emit_load_table_ptr(&mut self, dst: Reg, scratch: Reg, ga: GenericArg) -> Result<(), String> {
+        match ga {
+            GenericArg::Known(idx) => {
+                let c = self
+                    .env
+                    .lookup(idx)
+                    .map_err(|_| String::from("error: unresolved generic argument for table"))?;
+                let off = self.st.ensure_vtable(c)?;
+                self.st.asm.load_data_addr(dst, off);
+                Ok(())
+            }
+            GenericArg::FromTable(op) => {
+                self.load_operand_scalar(dst, op)?;
+                Ok(())
+            }
+            GenericArg::TablePart(op, part_idx) => {
+                self.load_operand_scalar(dst, op)?;
+                self.st.asm.emit(Inst::Ldr {
+                    width: Width::W64,
+                    rt: dst,
+                    addr: MemAddr::UnsignedOffset { base: dst, offset: 16 },
+                });
+                emit_add_imm_u64(&mut self.st.asm, dst, dst, (part_idx as u64) * 8, scratch);
+                self.st.asm.emit(Inst::Ldr {
+                    width: Width::W64,
+                    rt: dst,
+                    addr: MemAddr::UnsignedOffset { base: dst, offset: 0 },
+                });
+                Ok(())
             }
         }
     }
@@ -2686,15 +2818,48 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 self.store_scalar_to_local(X9, dst)
             }
             Rvalue::SizeFrom(ga) => {
-                let cty = self.resolve_generic_arg(ga)?;
-                let lay = layout_of(self.st.types, cty)?;
-                self.st.asm.mov_imm64(X9, lay.size());
+                match ga {
+                    GenericArg::Known(_) => {
+                        let cty = self.resolve_generic_arg(ga)?;
+                        let lay = layout_of(self.st.types, cty)?;
+                        self.st.asm.mov_imm64(X9, lay.size());
+                    }
+                    GenericArg::FromTable(_) | GenericArg::TablePart(_, _) => {
+                        self.emit_load_table_ptr(X9, X10, ga)?;
+                        self.st.asm.emit(Inst::Ldr {
+                            width: Width::W64,
+                            rt: X9,
+                            addr: MemAddr::UnsignedOffset { base: X9, offset: 0 },
+                        });
+                    }
+                }
                 self.store_scalar_to_local(X9, dst)
             }
             Rvalue::AlignFrom(ga) => {
-                let cty = self.resolve_generic_arg(ga)?;
-                let lay = layout_of(self.st.types, cty)?;
-                self.st.asm.mov_imm64(X9, lay.align());
+                match ga {
+                    GenericArg::Known(_) => {
+                        let cty = self.resolve_generic_arg(ga)?;
+                        let lay = layout_of(self.st.types, cty)?;
+                        self.st.asm.mov_imm64(X9, lay.align());
+                    }
+                    GenericArg::FromTable(_) | GenericArg::TablePart(_, _) => {
+                        self.emit_load_table_ptr(X9, X10, ga)?;
+                        self.st.asm.emit(Inst::Ldr {
+                            width: Width::W64,
+                            rt: X9,
+                            addr: MemAddr::UnsignedOffset { base: X9, offset: 8 },
+                        });
+                    }
+                }
+                self.store_scalar_to_local(X9, dst)
+            }
+            Rvalue::TablePointer(term_idx) => {
+                let c = self
+                    .env
+                    .lookup(term_idx)
+                    .map_err(|_| String::from("error: unresolved generic argument for TablePointer"))?;
+                let off = self.st.ensure_vtable(c)?;
+                self.st.asm.load_data_addr(X9, off);
                 self.store_scalar_to_local(X9, dst)
             }
             Rvalue::ConstValue(term_idx) => {
@@ -2703,10 +2868,20 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 self.store_scalar_to_local(X9, dst)
             }
             Rvalue::IsSame(a, b) => {
-                let ca = self.resolve_generic_arg(a)?;
-                let cb = self.resolve_generic_arg(b)?;
-                let eq = if ca == cb { 1u64 } else { 0u64 };
-                self.st.asm.mov_imm64(X9, eq);
+                match (a, b) {
+                    (GenericArg::Known(_), GenericArg::Known(_)) => {
+                        let ca = self.resolve_generic_arg(a)?;
+                        let cb = self.resolve_generic_arg(b)?;
+                        let eq = if ca == cb { 1u64 } else { 0u64 };
+                        self.st.asm.mov_imm64(X9, eq);
+                    }
+                    _ => {
+                        self.emit_load_table_ptr(X14, X11, a)?;
+                        self.emit_load_table_ptr(X10, X11, b)?;
+                        self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X14, rm: X10 });
+                        self.st.asm.emit(Inst::Cset { width: Width::W64, rd: X9, cond: Cond::Eq });
+                    }
+                }
                 self.store_scalar_to_local(X9, dst)
             }
             Rvalue::StaticPointer(id) => {
@@ -4201,10 +4376,19 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
             }
             Intrinsic::SystemCall(sc) => {
                 let name = sc.name();
-                if name == b"statx" || name == b"sched_getaffinity" {
-                    // Return -ENOSYS (-38) so std::fs::extended falls back cleanly to fstat/newfstatat
-                    // and std::thread::available_parallelism returns Err (no affinity syscall on Darwin).
+                if name == b"statx" {
+                    // Return -ENOSYS (-38) so std::fs::extended falls back cleanly to fstat/newfstatat.
                     self.st.asm.emit(Inst::MovN { width: Width::W64, rd: X0, imm16: 37, hw: 0 });
+                    self.store_scalar_to_local(X0, dst)
+                } else if name == b"sched_getaffinity" {
+                    self.load_operand_scalar(X14, ops[0])?;
+                    self.load_operand_scalar(X15, ops[1])?;
+                    self.load_operand_scalar(X12, ops[2])?;
+                    self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X0, rm: X14 });
+                    self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X1, rm: X15 });
+                    self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X2, rm: X12 });
+                    let lbl = self.st.rt.lbl_sched_getaffinity;
+                    self.st.bl_long(lbl);
                     self.store_scalar_to_local(X0, dst)
                 } else if name == b"exit" || name == b"exit_group" {
                     self.load_operand_scalar(X0, ops[0])?;
@@ -4668,6 +4852,7 @@ pub fn compile_units_with_foreign_symbols(
         getdirentries64: macho.add_import(b"___getdirentries64"),
         nanosleep: macho.add_import(b"_nanosleep"),
         getpid: macho.add_import(b"_getpid"),
+        sysconf: macho.add_import(b"_sysconf"),
     };
     let tls_size_data_off = macho.add_data_zeroed(8, 8);
     let input_bounds_data_off = macho.add_data_zeroed(48, 8);
@@ -4714,6 +4899,7 @@ pub fn compile_units_with_foreign_symbols(
         tls_size: 0,
         text_fixups: Vec::new(),
         static_ptr_fixups: Vec::new(),
+        vtable_offsets: HashMap::new(),
     };
 
     // 3. Enqueue `main` and emit `_start` + runtime helpers.
