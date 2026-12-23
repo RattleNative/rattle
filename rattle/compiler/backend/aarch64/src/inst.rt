@@ -317,4 +317,6 @@ pub enum Inst {
     Fmadd { dd: DReg, dn: DReg, dm: DReg, da: DReg, is_f32: bool },
     LdrF { is_f32: bool, dt: DReg, addr: MemAddr },
     StrF { is_f32: bool, dt: DReg, addr: MemAddr },
+    LdpF { dt1: DReg, dt2: DReg, base: Reg, offset: i16, mode: PairMode },
+    StpF { dt1: DReg, dt2: DReg, base: Reg, offset: i16, mode: PairMode },
 }

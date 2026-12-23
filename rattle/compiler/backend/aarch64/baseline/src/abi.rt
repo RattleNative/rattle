@@ -97,6 +97,10 @@ pub struct LocalSlot {
     pub immutable: bool,
     /// True if local is never read or disqualified.
     pub unused: bool,
+    /// True if local has at least one read, zero hot reads, and is not disqualified.
+    pub cold_only: bool,
+    /// True if local is an immutable `PassMode::Indirect` parameter accessed only via `Extract`/`VariantOf`.
+    pub indirect_param_ptr: bool,
 }
 
 /// Complete frame and calling-convention layout for one concrete function instance.
@@ -258,6 +262,8 @@ fn scan_storage(
                     temp_uses: 0,
                     immutable: false,
                     unused: false,
+                    cold_only: false,
+                    indirect_param_ptr: false,
                 });
                 scan_storage(inner, env, types, cursor, slots)?;
             }
@@ -288,6 +294,126 @@ fn scan_storage(
 pub fn body_is_empty(body: Body<'_>) -> bool {
     let mut it = body;
     it.next().is_none()
+}
+
+/// Returns true if `body` contains any `WithStorage` statement (recursively).
+pub fn body_has_with_storage(body: Body<'_>) -> bool {
+    let mut it = body;
+    while let Some(stmt) = it.next() {
+        match stmt {
+            Statement::WithStorage(_, _, _) => return true,
+            Statement::WithWitness(_, _, _, _, inner)
+            | Statement::Block(inner)
+            | Statement::Loop(inner) => {
+                if body_has_with_storage(inner) {
+                    return true;
+                }
+            }
+            Statement::Cond(_, t, f) => {
+                if body_has_with_storage(t) || body_has_with_storage(f) {
+                    return true;
+                }
+            }
+            Statement::Switch(_, arms, otherwise) => {
+                if body_has_with_storage(otherwise) {
+                    return true;
+                }
+                let mut ait = arms;
+                while let Some(arm) = ait.next() {
+                    if body_has_with_storage(arm.body) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Returns true if `stmt` contains an `Exit(d)` targeting the enclosing scope at `depth`.
+pub fn stmt_exits_to_depth(stmt: &Statement<'_>, depth: u32) -> bool {
+    match stmt {
+        Statement::Exit(d) => *d == depth,
+        Statement::WithStorage(_, _, inner) | Statement::WithWitness(_, _, _, _, inner) => {
+            body_exits_to_depth(inner.clone(), depth)
+        }
+        Statement::Block(inner) | Statement::Loop(inner) => {
+            body_exits_to_depth(inner.clone(), depth + 1)
+        }
+        Statement::Cond(_, t, f) => {
+            body_exits_to_depth(t.clone(), depth) || body_exits_to_depth(f.clone(), depth)
+        }
+        Statement::Switch(_, arms, otherwise) => {
+            if body_exits_to_depth(otherwise.clone(), depth) {
+                return true;
+            }
+            let mut ait = arms.clone();
+            while let Some(arm) = ait.next() {
+                if body_exits_to_depth(arm.body, depth) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Returns true if `body` contains any `Exit(d)` with `d >= min_depth`.
+pub fn body_has_exit_ge(body: Body<'_>, min_depth: u32) -> bool {
+    let mut it = body;
+    while let Some(stmt) = it.next() {
+        if stmt_has_exit_ge(&stmt, min_depth) {
+            return true;
+        }
+    }
+    false
+}
+
+fn stmt_has_exit_ge(stmt: &Statement<'_>, min_depth: u32) -> bool {
+    match stmt {
+        Statement::Exit(d) => *d >= min_depth,
+        Statement::WithStorage(_, _, inner) | Statement::WithWitness(_, _, _, _, inner) => {
+            body_has_exit_ge(inner.clone(), min_depth)
+        }
+        Statement::Block(inner) | Statement::Loop(inner) => {
+            body_has_exit_ge(inner.clone(), min_depth + 1)
+        }
+        Statement::Cond(_, t, f) => {
+            body_has_exit_ge(t.clone(), min_depth) || body_has_exit_ge(f.clone(), min_depth)
+        }
+        Statement::Switch(_, arms, otherwise) => {
+            if body_has_exit_ge(otherwise.clone(), min_depth) {
+                return true;
+            }
+            let mut ait = arms.clone();
+            while let Some(arm) = ait.next() {
+                if body_has_exit_ge(arm.body, min_depth) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Returns true if `body` has no `Exit(d)` with `d >= 1` and no `Exit(0)` except possibly as its very last top-level statement.
+pub fn body_only_exits_at_end(body: Body<'_>) -> bool {
+    let mut it = body;
+    let mut cur = it.next();
+    while let Some(stmt) = cur {
+        let next = it.next();
+        if next.is_none() && matches!(stmt, Statement::Exit(0)) {
+            return true;
+        }
+        if stmt_exits_to_depth(&stmt, 0) || stmt_has_exit_ge(&stmt, 1) {
+            return false;
+        }
+        cur = next;
+    }
+    true
 }
 
 /// Returns true if `body` contains an `Exit(d)` targeting the enclosing scope at `depth`.
@@ -376,15 +502,18 @@ struct UseScan {
     use_count: Vec<u32>,
     hot_uses: Vec<u32>,
     temp_ok: Vec<bool>,
+    only_extracted: Vec<bool>,
     next_body_id: u32,
 }
 
 impl UseScan {
     fn new(n_locals: usize, n_params: usize) -> UseScan {
         let mut temp_ok = vec![true; n_locals];
+        let mut only_extracted = vec![false; n_locals];
         let mut i = 0;
         while i < n_params && i < n_locals {
             temp_ok[i] = false;
+            only_extracted[i] = true;
             i += 1;
         }
         UseScan {
@@ -395,6 +524,7 @@ impl UseScan {
             use_count: vec![0u32; n_locals],
             hot_uses: vec![0u32; n_locals],
             temp_ok,
+            only_extracted,
             next_body_id: 0,
         }
     }
@@ -413,6 +543,21 @@ impl UseScan {
     }
 
     fn record_use(&mut self, local: Local, body_id: u32, w: u64) {
+        let idx = local as usize;
+        if idx < self.weights.len() {
+            self.only_extracted[idx] = false;
+            self.weights[idx] = self.weights[idx].saturating_add(w);
+            self.use_count[idx] = self.use_count[idx].saturating_add(1);
+            if w > 0 {
+                self.hot_uses[idx] = self.hot_uses[idx].saturating_add(1);
+            }
+            if self.def_count[idx] != 1 || self.def_body[idx] != body_id {
+                self.temp_ok[idx] = false;
+            }
+        }
+    }
+
+    fn record_use_extract(&mut self, local: Local, body_id: u32, w: u64) {
         let idx = local as usize;
         if idx < self.weights.len() {
             self.weights[idx] = self.weights[idx].saturating_add(w);
@@ -437,6 +582,12 @@ impl UseScan {
     fn use_op(&mut self, op: Operand, body_id: u32, w: u64) {
         if let Operand::Copy(l) = op {
             self.record_use(l, body_id, w);
+        }
+    }
+
+    fn use_op_extract(&mut self, op: Operand, body_id: u32, w: u64) {
+        if let Operand::Copy(l) = op {
+            self.record_use_extract(l, body_id, w);
         }
     }
 
@@ -527,7 +678,7 @@ impl UseScan {
                 }
             }
             Rvalue::Extract(op, _, _) | Rvalue::VariantOf(op) => {
-                self.use_op(*op, body_id, w);
+                self.use_op_extract(*op, body_id, w);
                 self.disqualify_op(*op);
             }
             Rvalue::Load(place) | Rvalue::AddressOf(place) | Rvalue::VariantAt(place) => {
@@ -555,15 +706,27 @@ impl UseScan {
     fn scan_body(&mut self, body: Body<'_>, loop_depth: u32, cold: bool) {
         let my_body = self.next_body_id;
         self.next_body_id += 1;
-        let _ = self.scan_body_with_id(body, my_body, loop_depth, cold);
+        let _ = self.scan_body_with_id(body, my_body, loop_depth, cold, false);
     }
 
-    fn scan_body_with_id(&mut self, body: Body<'_>, my_body: u32, loop_depth: u32, cold: bool) -> u32 {
+    fn scan_body_with_id(
+        &mut self,
+        body: Body<'_>,
+        my_body: u32,
+        loop_depth: u32,
+        cold: bool,
+        skip_trailing_exit: bool,
+    ) -> u32 {
         let mut cur_body = my_body;
         let shift = if loop_depth > 6 { 6 } else { loop_depth } * 3;
         let w = if cold { 0u64 } else { 1u64 << shift };
         let mut it = body;
-        while let Some(stmt) = it.next() {
+        let mut cur_stmt = it.next();
+        while let Some(stmt) = cur_stmt {
+            let next_stmt = it.next();
+            if skip_trailing_exit && next_stmt.is_none() && matches!(stmt, Statement::Exit(0)) {
+                break;
+            }
             match stmt {
                 Statement::Assign(dst, rv) => {
                     // Flushes before reading operands for Intrinsic and 128-bit ops.
@@ -664,11 +827,11 @@ impl UseScan {
                 }
                 Statement::WithStorage(local, _, inner) => {
                     self.record_def(local, cur_body, w);
-                    cur_body = self.scan_body_with_id(inner, cur_body, loop_depth, cold);
+                    cur_body = self.scan_body_with_id(inner, cur_body, loop_depth, cold, false);
                 }
                 Statement::WithWitness(op, _, _, _, inner) => {
                     self.use_op(op, cur_body, w);
-                    cur_body = self.scan_body_with_id(inner, cur_body, loop_depth, cold);
+                    cur_body = self.scan_body_with_id(inner, cur_body, loop_depth, cold, false);
                 }
                 Statement::Cond(test, t, f) => {
                     self.use_op(test, cur_body, w);
@@ -692,8 +855,8 @@ impl UseScan {
                     self.next_body_id += 1;
                 }
                 Statement::Block(inner) => {
-                    if !body_exits_to_depth(inner.clone(), 0) {
-                        cur_body = self.scan_body_with_id(inner, cur_body, loop_depth, cold);
+                    if body_only_exits_at_end(inner.clone()) {
+                        cur_body = self.scan_body_with_id(inner, cur_body, loop_depth, cold, true);
                     } else {
                         self.scan_body(inner, loop_depth, cold);
                         cur_body = self.next_body_id;
@@ -718,6 +881,7 @@ impl UseScan {
                     self.next_body_id += 1;
                 }
             }
+            cur_stmt = next_stmt;
         }
         cur_body
     }
@@ -786,6 +950,21 @@ pub fn compute_func_abi(
         ti += 1;
     }
 
+    let mut is_indirect_ptr = vec![false; n_locals];
+    let mut ipi = 0;
+    while ipi < params.len() && ipi < n_locals {
+        if params[ipi].mode == PassMode::Indirect
+            && params[ipi].reg.is_some()
+            && scan.def_count[ipi] == 0
+            && scan.only_extracted[ipi]
+            && scan.use_count[ipi] > 0
+        {
+            is_indirect_ptr[ipi] = true;
+            scan.weights[ipi] = scan.weights[ipi].saturating_add(1);
+        }
+        ipi += 1;
+    }
+
     let mut homes = vec![LocalHome::Stack; n_locals];
     let mut gpr_picked = 0u8;
     let mut fpr_picked = 0u8;
@@ -797,24 +976,25 @@ pub fn compute_func_abi(
         let mut idx = 0;
         while idx < n_locals {
             if matches!(homes[idx], LocalHome::Stack)
-                && !scan.disqualified[idx]
+                && (!scan.disqualified[idx] || is_indirect_ptr[idx])
                 && temp_uses[idx] == 0
                 && scan.hot_uses[idx] > 0
                 && scan.weights[idx] > best_w
             {
                 let (cty, sz, _) = local_meta[idx];
-                if matches!(sz, 1 | 2 | 4 | 8)
-                    && matches!(
-                        types.view(cty),
-                        View::Scalar(
-                            Ty::Bool
-                                | Ty::Usize
-                                | Ty::Isize
-                                | Ty::RawPointer
-                                | Ty::NonNull
-                                | Ty::Int(_)
-                        )
-                    )
+                if is_indirect_ptr[idx]
+                    || (matches!(sz, 1 | 2 | 4 | 8)
+                        && matches!(
+                            types.view(cty),
+                            View::Scalar(
+                                Ty::Bool
+                                    | Ty::Usize
+                                    | Ty::Isize
+                                    | Ty::RawPointer
+                                    | Ty::NonNull
+                                    | Ty::Int(_)
+                            )
+                        ))
                 {
                     best_w = scan.weights[idx];
                     best_idx = Some(idx);
@@ -889,17 +1069,21 @@ pub fn compute_func_abi(
         let home = homes[li];
         let fp_off = match home {
             LocalHome::Stack => {
-                let a = if li < params.len() {
-                    if al < 8 && sz <= 8 {
-                        if al == 0 { 1 } else { al }
-                    } else {
-                        if al < 8 { 8 } else { al }
-                    }
+                if is_indirect_ptr[li] {
+                    alloc_slot(&mut cursor, 8, 8)
                 } else {
-                    if al == 0 { 1 } else { al }
-                };
-                let slot_size = if sz == 0 { 0 } else { sz };
-                alloc_slot(&mut cursor, slot_size, a)
+                    let a = if li < params.len() {
+                        if al < 8 && sz <= 8 {
+                            if al == 0 { 1 } else { al }
+                        } else {
+                            if al < 8 { 8 } else { al }
+                        }
+                    } else {
+                        if al == 0 { 1 } else { al }
+                    };
+                    let slot_size = if sz == 0 { 0 } else { sz };
+                    alloc_slot(&mut cursor, slot_size, a)
+                }
             }
             LocalHome::Gpr(_) | LocalHome::Fpr(_) => 0,
         };
@@ -907,6 +1091,8 @@ pub fn compute_func_abi(
             && ((li < params.len() && scan.def_count[li] == 0)
                 || (li >= params.len() && scan.def_count[li] == 1));
         let unused = scan.use_count[li] == 0 && !scan.disqualified[li];
+        let cold_only =
+            scan.hot_uses[li] == 0 && scan.use_count[li] > 0 && !scan.disqualified[li];
         locals.push(LocalSlot {
             ty: cty,
             size: sz,
@@ -916,6 +1102,8 @@ pub fn compute_func_abi(
             temp_uses: temp_uses[li],
             immutable,
             unused,
+            cold_only,
+            indirect_param_ptr: is_indirect_ptr[li],
         });
         li += 1;
     }

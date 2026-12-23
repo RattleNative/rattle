@@ -3,7 +3,7 @@
 
 //! 32-bit little-endian AArch64 instruction encoder.
 
-use crate::inst::{Inst, MemAddr, PairMode, Reg, Shift, Width, XZR};
+use crate::inst::{DReg, Inst, MemAddr, PairMode, Reg, Shift, Width, XZR};
 
 /// Encode an `Add`/`Adds`/`Sub`/`Subs` immediate instruction.
 fn enc_add_sub_imm(width: Width, op: u32, s: u32, rd: Reg, rn: Reg, imm12: u16, shift12: bool) -> u32 {
@@ -157,7 +157,34 @@ fn enc_pair(
         | (scaled << 15)
         | (rt2.index() << 10)
         | (base.index() << 5)
-        | rt1.index()
+        | (rt1.index())
+}
+
+/// Encode a 64-bit SIMD/FP `LDP` (is_load=true) or `STP` (is_load=false) instruction.
+fn enc_pair_fp(
+    is_load: bool,
+    dt1: DReg,
+    dt2: DReg,
+    base: Reg,
+    offset: i16,
+    mode: PairMode,
+) -> u32 {
+    let idx = match mode {
+        PairMode::PostIndex => 0b001u32,
+        PairMode::SignedOffset => 0b010u32,
+        PairMode::PreIndex => 0b011u32,
+    };
+    let l = if is_load { 1u32 } else { 0u32 };
+    let imm7 = ((offset >> 3) as i32 as u32) & 0x7F;
+    (0b01u32 << 30)
+        | (0b101u32 << 27)
+        | (1u32 << 26)
+        | (idx << 23)
+        | (l << 22)
+        | (imm7 << 15)
+        | (dt2.index() << 10)
+        | (base.index() << 5)
+        | dt1.index()
 }
 
 /// Encode one AArch64 instruction into its 32-bit machine word.
@@ -486,6 +513,12 @@ pub fn encode_inst(inst: Inst) -> u32 {
         Inst::StrF { is_f32, dt, addr } => {
             let size = if is_f32 { 2u32 } else { 3u32 };
             enc_mem(size, 0, Reg { n: dt.n }, addr) | (1u32 << 26)
+        }
+        Inst::LdpF { dt1, dt2, base, offset, mode } => {
+            enc_pair_fp(true, dt1, dt2, base, offset, mode)
+        }
+        Inst::StpF { dt1, dt2, base, offset, mode } => {
+            enc_pair_fp(false, dt1, dt2, base, offset, mode)
         }
     }
 }
