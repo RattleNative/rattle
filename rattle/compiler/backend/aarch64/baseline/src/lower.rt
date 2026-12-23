@@ -1763,10 +1763,248 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                         }
                         Ok(())
                     }
+                    Rvalue::Unary(uop, ty, a) => {
+                        let elem_ty = self.resolve_ty(ty)?;
+                        let elem_lay = layout_of(self.st.types, elem_ty)?;
+                        let src_elem_size = elem_lay.size();
+                        let is_float = matches!(
+                            self.st.types.view(elem_ty),
+                            View::Scalar(Ty::Float(_) | Ty::MaybeNan(_))
+                        );
+                        let signed = is_signed_scalar(self.st.types, elem_ty);
+                        let a_is_simd = match a {
+                            Operand::Copy(l) => {
+                                matches!(self.st.types.view(self.local_slot(l)?.ty), View::Simd(_, _))
+                            }
+                            _ => false,
+                        };
+                        emit_fp_rel_addr(&mut self.st.asm, X13, dst_slot.fp_offset);
+                        let mut i = 0u64;
+                        while i < count {
+                            if let Operand::Copy(l) = a && a_is_simd {
+                                let s = self.local_slot(l)?;
+                                emit_fp_rel_addr(&mut self.st.asm, X14, s.fp_offset);
+                                emit_add_imm_u64(&mut self.st.asm, X9, X14, i * src_elem_size, X12);
+                                emit_load_scalar(&mut self.st.asm, X9, X9, src_elem_size, signed);
+                            } else {
+                                self.load_operand_scalar(X9, a)?;
+                            }
+                            if is_float {
+                                let is_f32 = src_elem_size == 4;
+                                if is_f32 {
+                                    self.st.asm.emit(Inst::FmovFromGpr32 { dd: D0, rn: X9 });
+                                } else {
+                                    self.st.asm.emit(Inst::FmovFromGpr { dd: D0, rn: X9 });
+                                }
+                                match uop {
+                                    UnaryOp::Neg => {
+                                        if is_f32 {
+                                            self.st.asm.emit(Inst::Fneg32 { dd: D0, dn: D0 });
+                                        } else {
+                                            self.st.asm.emit(Inst::Fneg { dd: D0, dn: D0 });
+                                        }
+                                    }
+                                    UnaryOp::Abs(_) => {
+                                        if is_f32 {
+                                            self.st.asm.emit(Inst::Fabs32 { dd: D0, dn: D0 });
+                                        } else {
+                                            self.st.asm.emit(Inst::Fabs { dd: D0, dn: D0 });
+                                        }
+                                    }
+                                    UnaryOp::Sqrt(_) => {
+                                        if is_f32 {
+                                            self.st.asm.emit(Inst::Fsqrt32 { dd: D0, dn: D0 });
+                                        } else {
+                                            self.st.asm.emit(Inst::Fsqrt { dd: D0, dn: D0 });
+                                        }
+                                    }
+                                    UnaryOp::ToWhole(_, rounding) => {
+                                        let rmode = match rounding {
+                                            Rounding::TiesEven => 0,
+                                            Rounding::TowardPositive => 1,
+                                            Rounding::TowardNegative => 2,
+                                            Rounding::TowardZero => 3,
+                                            Rounding::TiesAway => 4,
+                                        };
+                                        self.st.asm.emit(Inst::Frint { dd: D0, dn: D0, is_f32, rmode });
+                                    }
+                                    UnaryOp::Canonical => {}
+                                    other => {
+                                        return Err(format!(
+                                            "error: unsupported float EachLane UnaryOp: {other:?}"
+                                        ));
+                                    }
+                                }
+                                if is_f32 {
+                                    self.st.asm.emit(Inst::FmovToGpr32 { rd: X11, dn: D0 });
+                                } else {
+                                    self.st.asm.emit(Inst::FmovToGpr { rd: X11, dn: D0 });
+                                }
+                            } else {
+                                let w = int_width(src_elem_size);
+                                match uop {
+                                    UnaryOp::Neg => {
+                                        self.st.asm.emit(Inst::Neg { width: w, rd: X11, rm: X9 });
+                                        emit_normalize_int(&mut self.st.asm, X11, src_elem_size, signed);
+                                    }
+                                    UnaryOp::Not => {
+                                        self.st.asm.emit(Inst::Mvn { width: w, rd: X11, rm: X9 });
+                                        emit_normalize_int(&mut self.st.asm, X11, src_elem_size, signed);
+                                    }
+                                    UnaryOp::Abs(mode) => {
+                                        emit_normalize_int(&mut self.st.asm, X9, src_elem_size, true);
+                                        self.st.asm.emit(Inst::Neg { width: w, rd: X10, rm: X9 });
+                                        self.st.asm.emit(Inst::CmpImm {
+                                            width: w,
+                                            rn: X9,
+                                            imm12: 0,
+                                            shift12: false,
+                                        });
+                                        self.st.asm.emit(Inst::Csel {
+                                            width: w,
+                                            rd: X11,
+                                            rn: X9,
+                                            rm: X10,
+                                            cond: Cond::Ge,
+                                        });
+                                        if matches!(mode, Mode::Saturating) {
+                                            let max_val: u64 = if src_elem_size == 8 {
+                                                0x7FFF_FFFF_FFFF_FFFFu64
+                                            } else if src_elem_size == 4 {
+                                                0x7FFF_FFFFu64
+                                            } else if src_elem_size == 2 {
+                                                0x7FFFu64
+                                            } else {
+                                                0x7Fu64
+                                            };
+                                            self.st.asm.emit(Inst::CmpImm {
+                                                width: w,
+                                                rn: X11,
+                                                imm12: 0,
+                                                shift12: false,
+                                            });
+                                            self.st.asm.mov_imm64(X10, max_val);
+                                            self.st.asm.emit(Inst::Csel {
+                                                width: w,
+                                                rd: X11,
+                                                rn: X10,
+                                                rm: X11,
+                                                cond: Cond::Lt,
+                                            });
+                                        }
+                                        emit_normalize_int(&mut self.st.asm, X11, src_elem_size, signed);
+                                    }
+                                    UnaryOp::LeadingZeros => {
+                                        emit_normalize_int(&mut self.st.asm, X9, src_elem_size, false);
+                                        self.st.asm.emit(Inst::Clz { width: w, rd: X11, rn: X9 });
+                                        if src_elem_size == 1 {
+                                            self.st.asm.emit(Inst::SubImm {
+                                                width: Width::W32,
+                                                rd: X11,
+                                                rn: X11,
+                                                imm12: 24,
+                                                shift12: false,
+                                            });
+                                        } else if src_elem_size == 2 {
+                                            self.st.asm.emit(Inst::SubImm {
+                                                width: Width::W32,
+                                                rd: X11,
+                                                rn: X11,
+                                                imm12: 16,
+                                                shift12: false,
+                                            });
+                                        }
+                                    }
+                                    UnaryOp::TrailingZeros => {
+                                        emit_normalize_int(&mut self.st.asm, X9, src_elem_size, false);
+                                        if src_elem_size == 1 {
+                                            self.st.asm.emit(Inst::MovZ {
+                                                width: Width::W64,
+                                                rd: X10,
+                                                imm16: 0x100,
+                                                hw: 0,
+                                            });
+                                            self.st.asm.emit(Inst::OrrReg {
+                                                width: Width::W32,
+                                                rd: X9,
+                                                rn: X9,
+                                                rm: X10,
+                                                shift: Shift::Lsl,
+                                                amount: 0,
+                                            });
+                                        } else if src_elem_size == 2 {
+                                            self.st.asm.emit(Inst::MovZ {
+                                                width: Width::W64,
+                                                rd: X10,
+                                                imm16: 0x1,
+                                                hw: 1,
+                                            });
+                                            self.st.asm.emit(Inst::OrrReg {
+                                                width: Width::W32,
+                                                rd: X9,
+                                                rn: X9,
+                                                rm: X10,
+                                                shift: Shift::Lsl,
+                                                amount: 0,
+                                            });
+                                        }
+                                        self.st.asm.emit(Inst::Rbit { width: w, rd: X11, rn: X9 });
+                                        self.st.asm.emit(Inst::Clz { width: w, rd: X11, rn: X11 });
+                                    }
+                                    UnaryOp::SwapBytes => {
+                                        emit_normalize_int(&mut self.st.asm, X9, src_elem_size, false);
+                                        if src_elem_size == 8 {
+                                            self.st.asm.emit(Inst::Rev { width: Width::W64, rd: X11, rn: X9 });
+                                        } else if src_elem_size == 4 {
+                                            self.st.asm.emit(Inst::Rev { width: Width::W32, rd: X11, rn: X9 });
+                                        } else if src_elem_size == 2 {
+                                            self.st.asm.emit(Inst::Rev16 { width: Width::W32, rd: X11, rn: X9 });
+                                        } else {
+                                            self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X11, rm: X9 });
+                                        }
+                                        emit_normalize_int(&mut self.st.asm, X11, src_elem_size, signed);
+                                    }
+                                    UnaryOp::ReverseBits => {
+                                        emit_normalize_int(&mut self.st.asm, X9, src_elem_size, false);
+                                        self.st.asm.emit(Inst::Rbit { width: w, rd: X11, rn: X9 });
+                                        if src_elem_size == 1 {
+                                            self.st.asm.emit(Inst::LsrImm {
+                                                width: Width::W32,
+                                                rd: X11,
+                                                rn: X11,
+                                                shift: 24,
+                                            });
+                                        } else if src_elem_size == 2 {
+                                            self.st.asm.emit(Inst::LsrImm {
+                                                width: Width::W32,
+                                                rd: X11,
+                                                rn: X11,
+                                                shift: 16,
+                                            });
+                                        }
+                                        emit_normalize_int(&mut self.st.asm, X11, src_elem_size, signed);
+                                    }
+                                    other => {
+                                        return Err(format!(
+                                            "error: unsupported EachLane UnaryOp: {other:?}"
+                                        ));
+                                    }
+                                }
+                            }
+                            emit_add_imm_u64(&mut self.st.asm, X9, X13, i * elem_size, X12);
+                            emit_store_scalar(&mut self.st.asm, X11, X9, elem_size);
+                            i += 1;
+                        }
+                        Ok(())
+                    }
                     Rvalue::Binary(bop, ty, a, b) => {
                         let elem_ty = self.resolve_ty(ty)?;
                         let elem_lay = layout_of(self.st.types, elem_ty)?;
                         let elem_size = elem_lay.size();
+                        let is_float = matches!(
+                            self.st.types.view(elem_ty),
+                            View::Scalar(Ty::Float(_) | Ty::MaybeNan(_))
+                        );
                         let signed = is_signed_scalar(self.st.types, elem_ty);
                         let a_is_simd = match a {
                             Operand::Copy(l) => matches!(self.st.types.view(self.local_slot(l)?.ty), View::Simd(_, _)),
@@ -1795,67 +2033,137 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                             } else {
                                 self.load_operand_scalar(X10, b)?;
                             }
-                            match bop {
-                                BinaryOp::Add(Mode::Saturating) if !signed && elem_size < 8 => {
-                                    let max_v: u64 = (1u64 << (elem_size * 8)) - 1;
-                                    self.st.asm.emit(Inst::AddReg { width: Width::W64, rd: X11, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0 });
-                                    self.st.asm.mov_imm64(X12, max_v);
-                                    self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X11, rm: X12 });
-                                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X11, rn: X12, rm: X11, cond: Cond::Hi });
-                                }
-                                BinaryOp::Sub(Mode::Saturating) if !signed => {
-                                    self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X11, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0 });
-                                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X11, rn: X11, rm: XZR, cond: Cond::Cs });
-                                }
-                                BinaryOp::Add(_) => self.st.asm.emit(Inst::AddReg {
-                                    width: Width::W64, rd: X11, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0,
-                                }),
-                                BinaryOp::Sub(_) => self.st.asm.emit(Inst::SubReg {
-                                    width: Width::W64, rd: X11, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0,
-                                }),
-                                BinaryOp::Mul(_) => self.st.asm.emit(Inst::Mul {
-                                    width: Width::W64, rd: X11, rn: X9, rm: X10,
-                                }),
-                                BinaryOp::BitAnd => self.st.asm.emit(Inst::AndReg {
-                                    width: Width::W64, rd: X11, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0,
-                                }),
-                                BinaryOp::BitOr => self.st.asm.emit(Inst::OrrReg {
-                                    width: Width::W64, rd: X11, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0,
-                                }),
-                                BinaryOp::BitXor => self.st.asm.emit(Inst::EorReg {
-                                    width: Width::W64, rd: X11, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0,
-                                }),
-                                BinaryOp::Shl(mode) => {
-                                    let bit_w = (elem_size * 8) as u64;
-                                    if matches!(mode, Mode::Wrapping) {
-                                        self.st.asm.mov_imm64(X12, bit_w - 1);
-                                        self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X10, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0 });
-                                    }
-                                    self.st.asm.emit(Inst::LslReg { width: Width::W64, rd: X11, rn: X9, rm: X10 });
-                                }
-                                BinaryOp::Shr(mode) => {
-                                    let bit_w = (elem_size * 8) as u64;
-                                    if matches!(mode, Mode::Wrapping) {
-                                        self.st.asm.mov_imm64(X12, bit_w - 1);
-                                        self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X10, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0 });
-                                    }
-                                    if signed {
-                                        self.st.asm.emit(Inst::AsrReg { width: Width::W64, rd: X11, rn: X9, rm: X10 });
+                            if is_float {
+                                let is_f32 = elem_size == 4;
+                                if matches!(bop, BinaryOp::CopySign) {
+                                    let sign_mask = if is_f32 {
+                                        0x8000_0000u64
                                     } else {
-                                        self.st.asm.emit(Inst::LsrReg { width: Width::W64, rd: X11, rn: X9, rm: X10 });
+                                        0x8000_0000_0000_0000u64
+                                    };
+                                    self.st.asm.mov_imm64(X12, sign_mask);
+                                    self.st.asm.emit(Inst::AndReg {
+                                        width: Width::W64, rd: X10, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0,
+                                    });
+                                    self.st.asm.emit(Inst::Mvn { width: Width::W64, rd: X12, rm: X12 });
+                                    self.st.asm.emit(Inst::AndReg {
+                                        width: Width::W64, rd: X9, rn: X9, rm: X12, shift: Shift::Lsl, amount: 0,
+                                    });
+                                    self.st.asm.emit(Inst::OrrReg {
+                                        width: Width::W64, rd: X11, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0,
+                                    });
+                                } else {
+                                    if is_f32 {
+                                        self.st.asm.emit(Inst::FmovFromGpr32 { dd: D0, rn: X9 });
+                                        self.st.asm.emit(Inst::FmovFromGpr32 { dd: D1, rn: X10 });
+                                    } else {
+                                        self.st.asm.emit(Inst::FmovFromGpr { dd: D0, rn: X9 });
+                                        self.st.asm.emit(Inst::FmovFromGpr { dd: D1, rn: X10 });
+                                    }
+                                    match bop {
+                                        BinaryOp::Add(_) => {
+                                            if is_f32 {
+                                                self.st.asm.emit(Inst::Fadd32 { dd: D0, dn: D0, dm: D1 });
+                                            } else {
+                                                self.st.asm.emit(Inst::Fadd { dd: D0, dn: D0, dm: D1 });
+                                            }
+                                        }
+                                        BinaryOp::Sub(_) => {
+                                            if is_f32 {
+                                                self.st.asm.emit(Inst::Fsub32 { dd: D0, dn: D0, dm: D1 });
+                                            } else {
+                                                self.st.asm.emit(Inst::Fsub { dd: D0, dn: D0, dm: D1 });
+                                            }
+                                        }
+                                        BinaryOp::Mul(_) => {
+                                            if is_f32 {
+                                                self.st.asm.emit(Inst::Fmul32 { dd: D0, dn: D0, dm: D1 });
+                                            } else {
+                                                self.st.asm.emit(Inst::Fmul { dd: D0, dn: D0, dm: D1 });
+                                            }
+                                        }
+                                        BinaryOp::Div(_) => {
+                                            if is_f32 {
+                                                self.st.asm.emit(Inst::Fdiv32 { dd: D0, dn: D0, dm: D1 });
+                                            } else {
+                                                self.st.asm.emit(Inst::Fdiv { dd: D0, dn: D0, dm: D1 });
+                                            }
+                                        }
+                                        BinaryOp::Min(_) => self.st.asm.emit(Inst::Fminmax { dd: D0, dn: D0, dm: D1, is_f32, op: 3 }),
+                                        BinaryOp::Max(_) => self.st.asm.emit(Inst::Fminmax { dd: D0, dn: D0, dm: D1, is_f32, op: 2 }),
+                                        BinaryOp::Minimum(_) => self.st.asm.emit(Inst::Fminmax { dd: D0, dn: D0, dm: D1, is_f32, op: 1 }),
+                                        BinaryOp::Maximum(_) => self.st.asm.emit(Inst::Fminmax { dd: D0, dn: D0, dm: D1, is_f32, op: 0 }),
+                                        _ => return Err(format!("error: unsupported float EachLane BinaryOp: {bop:?}")),
+                                    }
+                                    if is_f32 {
+                                        self.st.asm.emit(Inst::FmovToGpr32 { rd: X11, dn: D0 });
+                                    } else {
+                                        self.st.asm.emit(Inst::FmovToGpr { rd: X11, dn: D0 });
                                     }
                                 }
-                                BinaryOp::Min(_) => {
-                                    let cond = if signed { Cond::Lt } else { Cond::Cc };
-                                    self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X10 });
-                                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X11, rn: X9, rm: X10, cond });
+                            } else {
+                                match bop {
+                                    BinaryOp::Add(Mode::Saturating) if !signed && elem_size < 8 => {
+                                        let max_v: u64 = (1u64 << (elem_size * 8)) - 1;
+                                        self.st.asm.emit(Inst::AddReg { width: Width::W64, rd: X11, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0 });
+                                        self.st.asm.mov_imm64(X12, max_v);
+                                        self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X11, rm: X12 });
+                                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X11, rn: X12, rm: X11, cond: Cond::Hi });
+                                    }
+                                    BinaryOp::Sub(Mode::Saturating) if !signed => {
+                                        self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X11, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0 });
+                                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X11, rn: X11, rm: XZR, cond: Cond::Cs });
+                                    }
+                                    BinaryOp::Add(_) => self.st.asm.emit(Inst::AddReg {
+                                        width: Width::W64, rd: X11, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0,
+                                    }),
+                                    BinaryOp::Sub(_) => self.st.asm.emit(Inst::SubReg {
+                                        width: Width::W64, rd: X11, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0,
+                                    }),
+                                    BinaryOp::Mul(_) => self.st.asm.emit(Inst::Mul {
+                                        width: Width::W64, rd: X11, rn: X9, rm: X10,
+                                    }),
+                                    BinaryOp::BitAnd => self.st.asm.emit(Inst::AndReg {
+                                        width: Width::W64, rd: X11, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0,
+                                    }),
+                                    BinaryOp::BitOr => self.st.asm.emit(Inst::OrrReg {
+                                        width: Width::W64, rd: X11, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0,
+                                    }),
+                                    BinaryOp::BitXor => self.st.asm.emit(Inst::EorReg {
+                                        width: Width::W64, rd: X11, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0,
+                                    }),
+                                    BinaryOp::Shl(mode) => {
+                                        let bit_w = (elem_size * 8) as u64;
+                                        if matches!(mode, Mode::Wrapping) {
+                                            self.st.asm.mov_imm64(X12, bit_w - 1);
+                                            self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X10, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0 });
+                                        }
+                                        self.st.asm.emit(Inst::LslReg { width: Width::W64, rd: X11, rn: X9, rm: X10 });
+                                    }
+                                    BinaryOp::Shr(mode) => {
+                                        let bit_w = (elem_size * 8) as u64;
+                                        if matches!(mode, Mode::Wrapping) {
+                                            self.st.asm.mov_imm64(X12, bit_w - 1);
+                                            self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X10, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0 });
+                                        }
+                                        if signed {
+                                            self.st.asm.emit(Inst::AsrReg { width: Width::W64, rd: X11, rn: X9, rm: X10 });
+                                        } else {
+                                            self.st.asm.emit(Inst::LsrReg { width: Width::W64, rd: X11, rn: X9, rm: X10 });
+                                        }
+                                    }
+                                    BinaryOp::Min(_) => {
+                                        let cond = if signed { Cond::Lt } else { Cond::Cc };
+                                        self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X10 });
+                                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X11, rn: X9, rm: X10, cond });
+                                    }
+                                    BinaryOp::Max(_) => {
+                                        let cond = if signed { Cond::Gt } else { Cond::Hi };
+                                        self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X10 });
+                                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X11, rn: X9, rm: X10, cond });
+                                    }
+                                    _ => return Err(format!("error: unsupported EachLane BinaryOp: {bop:?}")),
                                 }
-                                BinaryOp::Max(_) => {
-                                    let cond = if signed { Cond::Gt } else { Cond::Hi };
-                                    self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X10 });
-                                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X11, rn: X9, rm: X10, cond });
-                                }
-                                _ => return Err(format!("error: unsupported EachLane BinaryOp: {bop:?}")),
                             }
                             emit_add_imm_u64(&mut self.st.asm, X9, X13, i * elem_size, X12);
                             emit_store_scalar(&mut self.st.asm, X11, X9, elem_size);
@@ -1863,25 +2171,218 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                         }
                         Ok(())
                     }
-                    Rvalue::Cast(from_ty, to_ty, a)
-                    | Rvalue::TruncatingCast(from_ty, to_ty, a)
-                    | Rvalue::BitCast(from_ty, to_ty, a) => {
+                    Rvalue::MulAdd(_mode, ty, a, b, c) => {
+                        let elem_ty = self.resolve_ty(ty)?;
+                        let elem_size = layout_of(self.st.types, elem_ty)?.size();
+                        let is_f32 = elem_size == 4;
+                        let a_is_simd = match a {
+                            Operand::Copy(l) => matches!(self.st.types.view(self.local_slot(l)?.ty), View::Simd(_, _)),
+                            _ => false,
+                        };
+                        let b_is_simd = match b {
+                            Operand::Copy(l) => matches!(self.st.types.view(self.local_slot(l)?.ty), View::Simd(_, _)),
+                            _ => false,
+                        };
+                        let c_is_simd = match c {
+                            Operand::Copy(l) => matches!(self.st.types.view(self.local_slot(l)?.ty), View::Simd(_, _)),
+                            _ => false,
+                        };
+                        emit_fp_rel_addr(&mut self.st.asm, X13, dst_slot.fp_offset);
+                        let mut i = 0u64;
+                        while i < count {
+                            if let Operand::Copy(l) = a && a_is_simd {
+                                let s = self.local_slot(l)?;
+                                emit_fp_rel_addr(&mut self.st.asm, X14, s.fp_offset);
+                                emit_add_imm_u64(&mut self.st.asm, X9, X14, i * elem_size, X12);
+                                emit_load_scalar(&mut self.st.asm, X9, X9, elem_size, false);
+                            } else {
+                                self.load_operand_scalar(X9, a)?;
+                            }
+                            if let Operand::Copy(l) = b && b_is_simd {
+                                let s = self.local_slot(l)?;
+                                emit_fp_rel_addr(&mut self.st.asm, X14, s.fp_offset);
+                                emit_add_imm_u64(&mut self.st.asm, X10, X14, i * elem_size, X12);
+                                emit_load_scalar(&mut self.st.asm, X10, X10, elem_size, false);
+                            } else {
+                                self.load_operand_scalar(X10, b)?;
+                            }
+                            if let Operand::Copy(l) = c && c_is_simd {
+                                let s = self.local_slot(l)?;
+                                emit_fp_rel_addr(&mut self.st.asm, X14, s.fp_offset);
+                                emit_add_imm_u64(&mut self.st.asm, X11, X14, i * elem_size, X12);
+                                emit_load_scalar(&mut self.st.asm, X11, X11, elem_size, false);
+                            } else {
+                                self.load_operand_scalar(X11, c)?;
+                            }
+                            if is_f32 {
+                                self.st.asm.emit(Inst::FmovFromGpr32 { dd: D0, rn: X9 });
+                                self.st.asm.emit(Inst::FmovFromGpr32 { dd: D1, rn: X10 });
+                                self.st.asm.emit(Inst::FmovFromGpr32 { dd: D2, rn: X11 });
+                            } else {
+                                self.st.asm.emit(Inst::FmovFromGpr { dd: D0, rn: X9 });
+                                self.st.asm.emit(Inst::FmovFromGpr { dd: D1, rn: X10 });
+                                self.st.asm.emit(Inst::FmovFromGpr { dd: D2, rn: X11 });
+                            }
+                            self.st.asm.emit(Inst::Fmadd { dd: D0, dn: D0, dm: D1, da: D2, is_f32 });
+                            if is_f32 {
+                                self.st.asm.emit(Inst::FmovToGpr32 { rd: X11, dn: D0 });
+                            } else {
+                                self.st.asm.emit(Inst::FmovToGpr { rd: X11, dn: D0 });
+                            }
+                            emit_add_imm_u64(&mut self.st.asm, X9, X13, i * elem_size, X12);
+                            emit_store_scalar(&mut self.st.asm, X11, X9, elem_size);
+                            i += 1;
+                        }
+                        Ok(())
+                    }
+                    Rvalue::BitCast(from_ty, to_ty, a) => {
                         let a_local = match a {
                             Operand::Copy(l) => l,
-                            _ => return Err(String::from("error: EachLane cast expects local operand")),
+                            _ => return Err(String::from("error: EachLane BitCast expects local operand")),
                         };
                         let a_slot = self.local_slot(a_local)?;
                         let src_ty = self.resolve_ty(from_ty)?;
                         let dst_ty = self.resolve_ty(to_ty)?;
                         let src_size = layout_of(self.st.types, src_ty)?.size();
                         let dst_size = layout_of(self.st.types, dst_ty)?.size();
-                        let src_signed = is_signed_scalar(self.st.types, src_ty);
                         emit_fp_rel_addr(&mut self.st.asm, X14, a_slot.fp_offset);
                         emit_fp_rel_addr(&mut self.st.asm, X13, dst_slot.fp_offset);
                         let mut i = 0u64;
                         while i < count {
                             emit_add_imm_u64(&mut self.st.asm, X9, X14, i * src_size, X12);
-                            emit_load_scalar(&mut self.st.asm, X9, X9, src_size, src_signed);
+                            emit_load_scalar(&mut self.st.asm, X9, X9, src_size, false);
+                            emit_add_imm_u64(&mut self.st.asm, X10, X13, i * dst_size, X12);
+                            emit_store_scalar(&mut self.st.asm, X9, X10, dst_size);
+                            i += 1;
+                        }
+                        Ok(())
+                    }
+                    Rvalue::Cast(from_ty, to_ty, a)
+                    | Rvalue::TruncatingCast(from_ty, to_ty, a)
+                    | Rvalue::RoundingCast(_, from_ty, to_ty, a)
+                    | Rvalue::SaturatingCast(from_ty, to_ty, a) => {
+                        let is_saturating = matches!(rv, Rvalue::SaturatingCast(..));
+                        let a_is_simd = match a {
+                            Operand::Copy(l) => matches!(self.st.types.view(self.local_slot(l)?.ty), View::Simd(_, _)),
+                            _ => false,
+                        };
+                        let src_ty = self.resolve_ty(from_ty)?;
+                        let dst_ty = self.resolve_ty(to_ty)?;
+                        let src_size = layout_of(self.st.types, src_ty)?.size();
+                        let dst_size = layout_of(self.st.types, dst_ty)?.size();
+                        let from_is_float = matches!(
+                            self.st.types.view(src_ty),
+                            View::Scalar(Ty::Float(_) | Ty::MaybeNan(_))
+                        );
+                        let to_is_float = matches!(
+                            self.st.types.view(dst_ty),
+                            View::Scalar(Ty::Float(_) | Ty::MaybeNan(_))
+                        );
+                        let src_signed = is_signed_scalar(self.st.types, src_ty);
+                        let dst_signed = is_signed_scalar(self.st.types, dst_ty);
+                        emit_fp_rel_addr(&mut self.st.asm, X13, dst_slot.fp_offset);
+                        let mut i = 0u64;
+                        while i < count {
+                            if let Operand::Copy(l) = a && a_is_simd {
+                                let a_slot = self.local_slot(l)?;
+                                emit_fp_rel_addr(&mut self.st.asm, X14, a_slot.fp_offset);
+                                emit_add_imm_u64(&mut self.st.asm, X9, X14, i * src_size, X12);
+                                emit_load_scalar(&mut self.st.asm, X9, X9, src_size, src_signed);
+                            } else {
+                                self.load_operand_scalar(X9, a)?;
+                            }
+                            if from_is_float && to_is_float {
+                                if src_size == 4 && dst_size == 8 {
+                                    self.st.asm.emit(Inst::FmovFromGpr32 { dd: D0, rn: X9 });
+                                    self.st.asm.emit(Inst::FcvtS2D { dd: D0, dn: D0 });
+                                    self.st.asm.emit(Inst::FmovToGpr { rd: X9, dn: D0 });
+                                } else if src_size == 8 && dst_size == 4 {
+                                    self.st.asm.emit(Inst::FmovFromGpr { dd: D0, rn: X9 });
+                                    self.st.asm.emit(Inst::FcvtD2S { dd: D0, dn: D0 });
+                                    self.st.asm.emit(Inst::FmovToGpr32 { rd: X9, dn: D0 });
+                                }
+                            } else if !from_is_float && to_is_float {
+                                emit_normalize_int(&mut self.st.asm, X9, src_size, src_signed);
+                                if dst_size == 4 {
+                                    if src_signed {
+                                        self.st.asm.emit(Inst::Scvtf32 { dd: D0, rn: X9 });
+                                    } else {
+                                        self.st.asm.emit(Inst::Ucvtf32 { dd: D0, rn: X9 });
+                                    }
+                                    self.st.asm.emit(Inst::FmovToGpr32 { rd: X9, dn: D0 });
+                                } else {
+                                    if src_signed {
+                                        self.st.asm.emit(Inst::Scvtf { dd: D0, rn: X9 });
+                                    } else {
+                                        self.st.asm.emit(Inst::Ucvtf { dd: D0, rn: X9 });
+                                    }
+                                    self.st.asm.emit(Inst::FmovToGpr { rd: X9, dn: D0 });
+                                }
+                            } else if from_is_float && !to_is_float {
+                                if src_size == 4 {
+                                    self.st.asm.emit(Inst::FmovFromGpr32 { dd: D0, rn: X9 });
+                                    if dst_signed {
+                                        self.st.asm.emit(Inst::Fcvtzs32 { rd: X9, dn: D0 });
+                                    } else {
+                                        self.st.asm.emit(Inst::Fcvtzu32 { rd: X9, dn: D0 });
+                                    }
+                                } else {
+                                    self.st.asm.emit(Inst::FmovFromGpr { dd: D0, rn: X9 });
+                                    if dst_signed {
+                                        self.st.asm.emit(Inst::Fcvtzs { rd: X9, dn: D0 });
+                                    } else {
+                                        self.st.asm.emit(Inst::Fcvtzu { rd: X9, dn: D0 });
+                                    }
+                                }
+                                if is_saturating && dst_size < 8 {
+                                    let (min_v, max_v): (u64, u64) = match (dst_size, dst_signed) {
+                                        (1, false) => (0, 0xFF),
+                                        (2, false) => (0, 0xFFFF),
+                                        (4, false) => (0, 0xFFFF_FFFF),
+                                        (1, true) => (0xFFFF_FFFF_FFFF_FF80, 0x7F),
+                                        (2, true) => (0xFFFF_FFFF_FFFF_8000, 0x7FFF),
+                                        _ => (0xFFFF_FFFF_8000_0000, 0x7FFF_FFFF),
+                                    };
+                                    self.st.asm.mov_imm64(X10, max_v);
+                                    self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X10 });
+                                    let gt = if dst_signed { Cond::Gt } else { Cond::Hi };
+                                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X10, rm: X9, cond: gt });
+                                    if dst_signed {
+                                        self.st.asm.mov_imm64(X10, min_v);
+                                        self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X10 });
+                                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X10, rm: X9, cond: Cond::Lt });
+                                    }
+                                }
+                                emit_normalize_int(&mut self.st.asm, X9, dst_size, dst_signed);
+                            } else {
+                                emit_normalize_int(&mut self.st.asm, X9, src_size, src_signed);
+                                if is_saturating {
+                                    if src_signed && !dst_signed {
+                                        self.st.asm.emit(Inst::CmpImm { width: Width::W64, rn: X9, imm12: 0, shift12: false });
+                                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: XZR, rm: X9, cond: Cond::Lt });
+                                    }
+                                    if dst_size < 8 {
+                                        let (min_v, max_v): (u64, u64) = match (dst_size, dst_signed) {
+                                            (1, false) => (0, 0xFF),
+                                            (2, false) => (0, 0xFFFF),
+                                            (4, false) => (0, 0xFFFF_FFFF),
+                                            (1, true) => (0xFFFF_FFFF_FFFF_FF80, 0x7F),
+                                            (2, true) => (0xFFFF_FFFF_FFFF_8000, 0x7FFF),
+                                            _ => (0xFFFF_FFFF_8000_0000, 0x7FFF_FFFF),
+                                        };
+                                        self.st.asm.mov_imm64(X10, max_v);
+                                        self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X10 });
+                                        let gt = if dst_signed { Cond::Gt } else { Cond::Hi };
+                                        self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X10, rm: X9, cond: gt });
+                                        if dst_signed {
+                                            self.st.asm.mov_imm64(X10, min_v);
+                                            self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X10 });
+                                            self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X10, rm: X9, cond: Cond::Lt });
+                                        }
+                                    }
+                                }
+                                emit_normalize_int(&mut self.st.asm, X9, dst_size, dst_signed);
+                            }
                             emit_add_imm_u64(&mut self.st.asm, X10, X13, i * dst_size, X12);
                             emit_store_scalar(&mut self.st.asm, X9, X10, dst_size);
                             i += 1;
@@ -1896,47 +2397,83 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                     self.simd_info(dst_slot.ty)?;
                 match rv {
                     Rvalue::Binary(bop, ty, a, b) => {
-                        let a_local = match a {
-                            Operand::Copy(l) => l,
-                            _ => return Err(String::from("error: AllOnesIf expects local lhs")),
-                        };
-                        let b_local = match b {
-                            Operand::Copy(l) => l,
-                            _ => return Err(String::from("error: AllOnesIf expects local rhs")),
-                        };
-                        let a_slot = self.local_slot(a_local)?;
-                        let b_slot = self.local_slot(b_local)?;
                         let elem_ty = self.resolve_ty(ty)?;
                         let elem_lay = layout_of(self.st.types, elem_ty)?;
                         let elem_size = elem_lay.size();
+                        let is_float = matches!(
+                            self.st.types.view(elem_ty),
+                            View::Scalar(Ty::Float(_) | Ty::MaybeNan(_))
+                        );
                         let signed = is_signed_scalar(self.st.types, elem_ty);
-                        let cond = match bop {
-                            BinaryOp::Eq => Cond::Eq,
-                            BinaryOp::Ne => Cond::Ne,
-                            BinaryOp::Lt if signed => Cond::Lt,
-                            BinaryOp::Lt => Cond::Cc,
-                            BinaryOp::Le if signed => Cond::Le,
-                            BinaryOp::Le => Cond::Ls,
-                            BinaryOp::Gt if signed => Cond::Gt,
-                            BinaryOp::Gt => Cond::Hi,
-                            BinaryOp::Ge if signed => Cond::Ge,
-                            BinaryOp::Ge => Cond::Cs,
-                            _ => return Err(String::from("error: unsupported AllOnesIf binary op")),
+                        let a_is_simd = match a {
+                            Operand::Copy(l) => matches!(self.st.types.view(self.local_slot(l)?.ty), View::Simd(_, _)),
+                            _ => false,
+                        };
+                        let b_is_simd = match b {
+                            Operand::Copy(l) => matches!(self.st.types.view(self.local_slot(l)?.ty), View::Simd(_, _)),
+                            _ => false,
+                        };
+                        let cond = if is_float {
+                            match bop {
+                                BinaryOp::Eq => Cond::Eq,
+                                BinaryOp::Ne => Cond::Ne,
+                                BinaryOp::Lt => Cond::Mi,
+                                BinaryOp::Le => Cond::Ls,
+                                BinaryOp::Gt => Cond::Gt,
+                                BinaryOp::Ge => Cond::Ge,
+                                _ => return Err(format!("error: unsupported float AllOnesIf binary op: {bop:?}")),
+                            }
+                        } else {
+                            match bop {
+                                BinaryOp::Eq => Cond::Eq,
+                                BinaryOp::Ne => Cond::Ne,
+                                BinaryOp::Lt if signed => Cond::Lt,
+                                BinaryOp::Lt => Cond::Cc,
+                                BinaryOp::Le if signed => Cond::Le,
+                                BinaryOp::Le => Cond::Ls,
+                                BinaryOp::Gt if signed => Cond::Gt,
+                                BinaryOp::Gt => Cond::Hi,
+                                BinaryOp::Ge if signed => Cond::Ge,
+                                BinaryOp::Ge => Cond::Cs,
+                                _ => return Err(format!("error: unsupported AllOnesIf binary op: {bop:?}")),
+                            }
                         };
                         emit_fp_rel_addr(&mut self.st.asm, X13, dst_slot.fp_offset);
-                        emit_fp_rel_addr(&mut self.st.asm, X14, a_slot.fp_offset);
-                        emit_fp_rel_addr(&mut self.st.asm, X15, b_slot.fp_offset);
                         let mut i = 0u64;
                         while i < dst_count {
-                            emit_add_imm_u64(&mut self.st.asm, X9, X14, i * elem_size, X12);
-                            emit_load_scalar(&mut self.st.asm, X9, X9, elem_size, signed);
-                            emit_add_imm_u64(&mut self.st.asm, X10, X15, i * elem_size, X12);
-                            emit_load_scalar(&mut self.st.asm, X10, X10, elem_size, signed);
-                            self.st.asm.emit(Inst::CmpReg {
-                                width: Width::W64,
-                                rn: X9,
-                                rm: X10,
-                            });
+                            if let Operand::Copy(l) = a && a_is_simd {
+                                let a_slot = self.local_slot(l)?;
+                                emit_fp_rel_addr(&mut self.st.asm, X14, a_slot.fp_offset);
+                                emit_add_imm_u64(&mut self.st.asm, X9, X14, i * elem_size, X12);
+                                emit_load_scalar(&mut self.st.asm, X9, X9, elem_size, signed);
+                            } else {
+                                self.load_operand_scalar(X9, a)?;
+                            }
+                            if let Operand::Copy(l) = b && b_is_simd {
+                                let b_slot = self.local_slot(l)?;
+                                emit_fp_rel_addr(&mut self.st.asm, X15, b_slot.fp_offset);
+                                emit_add_imm_u64(&mut self.st.asm, X10, X15, i * elem_size, X12);
+                                emit_load_scalar(&mut self.st.asm, X10, X10, elem_size, signed);
+                            } else {
+                                self.load_operand_scalar(X10, b)?;
+                            }
+                            if is_float {
+                                if elem_size == 4 {
+                                    self.st.asm.emit(Inst::FmovFromGpr32 { dd: D0, rn: X9 });
+                                    self.st.asm.emit(Inst::FmovFromGpr32 { dd: D1, rn: X10 });
+                                    self.st.asm.emit(Inst::Fcmp32 { dn: D0, dm: D1 });
+                                } else {
+                                    self.st.asm.emit(Inst::FmovFromGpr { dd: D0, rn: X9 });
+                                    self.st.asm.emit(Inst::FmovFromGpr { dd: D1, rn: X10 });
+                                    self.st.asm.emit(Inst::Fcmp { dn: D0, dm: D1 });
+                                }
+                            } else {
+                                self.st.asm.emit(Inst::CmpReg {
+                                    width: Width::W64,
+                                    rn: X9,
+                                    rm: X10,
+                                });
+                            }
                             self.st.asm.emit(Inst::Cset {
                                 width: Width::W64,
                                 rd: X11,
@@ -2051,7 +2588,479 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                     }
                 }
             }
-            _ => Err(String::from("error: unsupported SIMD VectorOp in baseline AArch64")),
+            VectorOp::Shuffle(a, b, indices) => {
+                let a_local = match a {
+                    Operand::Copy(l) => l,
+                    _ => return Err(String::from("error: Shuffle expects local a")),
+                };
+                let b_local = match b {
+                    Operand::Copy(l) => l,
+                    _ => return Err(String::from("error: Shuffle expects local b")),
+                };
+                let a_slot = self.local_slot(a_local)?;
+                let b_slot = self.local_slot(b_local)?;
+                let (_elem, elem_size, src_count, _signed) = self.simd_info(a_slot.ty)?;
+                let alias = dst_slot.fp_offset == a_slot.fp_offset
+                    || dst_slot.fp_offset == b_slot.fp_offset;
+                let stage_sz = align_up(dst_slot.size, 16);
+                if alias {
+                    emit_sub_sp(&mut self.st.asm, stage_sz);
+                    self.st.asm.emit(Inst::MovSp { width: Width::W64, rd: X13, rn: SP });
+                } else {
+                    emit_fp_rel_addr(&mut self.st.asm, X13, dst_slot.fp_offset);
+                }
+                emit_fp_rel_addr(&mut self.st.asm, X14, a_slot.fp_offset);
+                emit_fp_rel_addr(&mut self.st.asm, X15, b_slot.fp_offset);
+                let mut it = indices;
+                let mut i = 0u64;
+                while let Some(idx_val) = it.next() {
+                    let idx_u = idx_val as u64;
+                    if idx_u < src_count {
+                        emit_add_imm_u64(&mut self.st.asm, X9, X14, idx_u * elem_size, X12);
+                    } else {
+                        emit_add_imm_u64(&mut self.st.asm, X9, X15, (idx_u - src_count) * elem_size, X12);
+                    }
+                    emit_load_scalar(&mut self.st.asm, X9, X9, elem_size, false);
+                    emit_add_imm_u64(&mut self.st.asm, X10, X13, i * elem_size, X12);
+                    emit_store_scalar(&mut self.st.asm, X9, X10, elem_size);
+                    i += 1;
+                }
+                if alias {
+                    emit_fp_rel_addr(&mut self.st.asm, X9, dst_slot.fp_offset);
+                    self.st.asm.emit(Inst::MovSp { width: Width::W64, rd: X10, rn: SP });
+                    emit_copy_inline(&mut self.st.asm, X9, X10, dst_slot.size);
+                    emit_add_sp(&mut self.st.asm, stage_sz);
+                }
+                Ok(())
+            }
+            VectorOp::GetLane(v, idx) => {
+                let v_local = match v {
+                    Operand::Copy(l) => l,
+                    _ => return Err(String::from("error: GetLane expects local vector")),
+                };
+                let v_slot = self.local_slot(v_local)?;
+                let (_elem, elem_size, _count, signed) = self.simd_info(v_slot.ty)?;
+                self.load_operand_scalar(X10, idx)?;
+                emit_fp_rel_addr(&mut self.st.asm, X11, v_slot.fp_offset);
+                self.st.asm.mov_imm64(X12, elem_size);
+                self.st.asm.emit(Inst::Madd { width: Width::W64, rd: X11, rn: X10, rm: X12, ra: X11 });
+                emit_load_scalar(&mut self.st.asm, X9, X11, elem_size, signed);
+                self.store_scalar_to_local(X9, dst)
+            }
+            VectorOp::SetLane(v, idx, val) => {
+                let v_local = match v {
+                    Operand::Copy(l) => l,
+                    _ => return Err(String::from("error: SetLane expects local vector")),
+                };
+                let v_slot = self.local_slot(v_local)?;
+                let (_elem, elem_size, _count, _signed) = self.simd_info(dst_slot.ty)?;
+                if dst_slot.fp_offset != v_slot.fp_offset {
+                    emit_fp_rel_addr(&mut self.st.asm, X9, dst_slot.fp_offset);
+                    emit_fp_rel_addr(&mut self.st.asm, X10, v_slot.fp_offset);
+                    emit_copy_inline(&mut self.st.asm, X9, X10, dst_slot.size);
+                }
+                self.load_operand_scalar(X10, idx)?;
+                self.load_operand_scalar(X9, val)?;
+                emit_fp_rel_addr(&mut self.st.asm, X11, dst_slot.fp_offset);
+                self.st.asm.mov_imm64(X12, elem_size);
+                self.st.asm.emit(Inst::Madd { width: Width::W64, rd: X11, rn: X10, rm: X12, ra: X11 });
+                emit_store_scalar(&mut self.st.asm, X9, X11, elem_size);
+                Ok(())
+            }
+            VectorOp::LaneIndices => {
+                let (_elem, elem_size, count, _signed) = self.simd_info(dst_slot.ty)?;
+                emit_fp_rel_addr(&mut self.st.asm, X13, dst_slot.fp_offset);
+                let mut i = 0u64;
+                while i < count {
+                    self.st.asm.mov_imm64(X9, i);
+                    emit_add_imm_u64(&mut self.st.asm, X10, X13, i * elem_size, X12);
+                    emit_store_scalar(&mut self.st.asm, X9, X10, elem_size);
+                    i += 1;
+                }
+                Ok(())
+            }
+            VectorOp::ToBools(mask) => {
+                let (_elem, dst_elem_size, dst_count, _signed) = self.simd_info(dst_slot.ty)?;
+                emit_fp_rel_addr(&mut self.st.asm, X13, dst_slot.fp_offset);
+                match mask {
+                    Mask::TopBits(m) | Mask::TrueLanes(m) => {
+                        let m_local = match m {
+                            Operand::Copy(l) => l,
+                            _ => return Err(String::from("error: ToBools mask expects local")),
+                        };
+                        let m_slot = self.local_slot(m_local)?;
+                        let (_me, m_elem_size, _mc, _ms) = self.simd_info(m_slot.ty)?;
+                        emit_fp_rel_addr(&mut self.st.asm, X14, m_slot.fp_offset);
+                        let mut i = 0u64;
+                        while i < dst_count {
+                            emit_add_imm_u64(&mut self.st.asm, X9, X14, i * m_elem_size, X12);
+                            emit_load_scalar(&mut self.st.asm, X9, X9, m_elem_size, false);
+                            self.st.asm.emit(Inst::LsrImm {
+                                width: Width::W64,
+                                rd: X9,
+                                rn: X9,
+                                shift: (m_elem_size * 8 - 1) as u8,
+                            });
+                            emit_add_imm_u64(&mut self.st.asm, X10, X13, i * dst_elem_size, X12);
+                            emit_store_scalar(&mut self.st.asm, X9, X10, dst_elem_size);
+                            i += 1;
+                        }
+                        Ok(())
+                    }
+                    Mask::SetBits(bits_op) => {
+                        self.load_operand_scalar(X11, bits_op)?;
+                        let mut i = 0u64;
+                        while i < dst_count {
+                            if i > 0 {
+                                self.st.asm.emit(Inst::LsrImm {
+                                    width: Width::W64,
+                                    rd: X9,
+                                    rn: X11,
+                                    shift: i as u8,
+                                });
+                            } else {
+                                self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X9, rm: X11 });
+                            }
+                            self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X12, imm16: 1, hw: 0 });
+                            self.st.asm.emit(Inst::AndReg {
+                                width: Width::W64, rd: X9, rn: X9, rm: X12, shift: Shift::Lsl, amount: 0,
+                            });
+                            emit_add_imm_u64(&mut self.st.asm, X10, X13, i * dst_elem_size, X12);
+                            emit_store_scalar(&mut self.st.asm, X9, X10, dst_elem_size);
+                            i += 1;
+                        }
+                        Ok(())
+                    }
+                    Mask::FirstLanes(_) => {
+                        Err(String::from("error: unsupported FirstLanes mask in ToBools"))
+                    }
+                }
+            }
+            VectorOp::Swizzle(block, table, indices) => {
+                let t_local = match table {
+                    Operand::Copy(l) => l,
+                    _ => return Err(String::from("error: Swizzle expects local table")),
+                };
+                let idx_local = match indices {
+                    Operand::Copy(l) => l,
+                    _ => return Err(String::from("error: Swizzle expects local indices")),
+                };
+                let t_slot = self.local_slot(t_local)?;
+                let idx_slot = self.local_slot(idx_local)?;
+                let (_te, elem_size, t_count, _ts) = self.simd_info(t_slot.ty)?;
+                let (_ie, idx_elem_size, dst_count, _is) = self.simd_info(idx_slot.ty)?;
+                let alias = dst_slot.fp_offset == t_slot.fp_offset
+                    || dst_slot.fp_offset == idx_slot.fp_offset;
+                let stage_sz = align_up(dst_slot.size, 16);
+                if alias {
+                    emit_sub_sp(&mut self.st.asm, stage_sz);
+                    self.st.asm.emit(Inst::MovSp { width: Width::W64, rd: X13, rn: SP });
+                } else {
+                    emit_fp_rel_addr(&mut self.st.asm, X13, dst_slot.fp_offset);
+                }
+                emit_fp_rel_addr(&mut self.st.asm, X14, t_slot.fp_offset);
+                emit_fp_rel_addr(&mut self.st.asm, X15, idx_slot.fp_offset);
+                let mut i = 0u64;
+                while i < dst_count {
+                    emit_add_imm_u64(&mut self.st.asm, X10, X15, i * idx_elem_size, X12);
+                    emit_load_scalar(&mut self.st.asm, X10, X10, idx_elem_size, false);
+                    let limit = match block {
+                        Some(bs) => bs as u64,
+                        None => t_count,
+                    };
+                    let oob_lbl = self.st.asm.new_label();
+                    let done_lbl = self.st.asm.new_label();
+                    self.st.asm.mov_imm64(X12, limit);
+                    self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X10, rm: X12 });
+                    self.st.asm.b_cond_label(Cond::Cs, oob_lbl);
+                    let base_lane = match block {
+                        Some(bs) => (i / (bs as u64)) * (bs as u64),
+                        None => 0,
+                    };
+                    if base_lane > 0 {
+                        self.st.asm.mov_imm64(X12, base_lane);
+                        self.st.asm.emit(Inst::AddReg {
+                            width: Width::W64, rd: X10, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0,
+                        });
+                    }
+                    self.st.asm.mov_imm64(X12, elem_size);
+                    self.st.asm.emit(Inst::Madd { width: Width::W64, rd: X10, rn: X10, rm: X12, ra: X14 });
+                    emit_load_scalar(&mut self.st.asm, X9, X10, elem_size, false);
+                    self.st.asm.b_label(done_lbl);
+                    self.st.asm.bind(oob_lbl);
+                    self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X9, imm16: 0, hw: 0 });
+                    self.st.asm.bind(done_lbl);
+                    emit_add_imm_u64(&mut self.st.asm, X10, X13, i * elem_size, X12);
+                    emit_store_scalar(&mut self.st.asm, X9, X10, elem_size);
+                    i += 1;
+                }
+                if alias {
+                    emit_fp_rel_addr(&mut self.st.asm, X9, dst_slot.fp_offset);
+                    self.st.asm.emit(Inst::MovSp { width: Width::W64, rd: X10, rn: SP });
+                    emit_copy_inline(&mut self.st.asm, X9, X10, dst_slot.size);
+                    emit_add_sp(&mut self.st.asm, stage_sz);
+                }
+                Ok(())
+            }
+            VectorOp::ShuffleBy(a, b, indices) => {
+                let a_local = match a {
+                    Operand::Copy(l) => l,
+                    _ => return Err(String::from("error: ShuffleBy expects local a")),
+                };
+                let b_local = match b {
+                    Operand::Copy(l) => l,
+                    _ => return Err(String::from("error: ShuffleBy expects local b")),
+                };
+                let idx_local = match indices {
+                    Operand::Copy(l) => l,
+                    _ => return Err(String::from("error: ShuffleBy expects local indices")),
+                };
+                let a_slot = self.local_slot(a_local)?;
+                let b_slot = self.local_slot(b_local)?;
+                let idx_slot = self.local_slot(idx_local)?;
+                let (_ae, elem_size, a_count, _as) = self.simd_info(a_slot.ty)?;
+                let (_ie, idx_elem_size, dst_count, _is) = self.simd_info(idx_slot.ty)?;
+                let alias = dst_slot.fp_offset == a_slot.fp_offset
+                    || dst_slot.fp_offset == b_slot.fp_offset
+                    || dst_slot.fp_offset == idx_slot.fp_offset;
+                let stage_sz = align_up(dst_slot.size, 16);
+                if alias {
+                    emit_sub_sp(&mut self.st.asm, stage_sz);
+                    self.st.asm.emit(Inst::MovSp { width: Width::W64, rd: X13, rn: SP });
+                } else {
+                    emit_fp_rel_addr(&mut self.st.asm, X13, dst_slot.fp_offset);
+                }
+                emit_fp_rel_addr(&mut self.st.asm, X14, a_slot.fp_offset);
+                emit_fp_rel_addr(&mut self.st.asm, X15, b_slot.fp_offset);
+                let mut i = 0u64;
+                while i < dst_count {
+                    emit_fp_rel_addr(&mut self.st.asm, X10, idx_slot.fp_offset);
+                    emit_add_imm_u64(&mut self.st.asm, X10, X10, i * idx_elem_size, X12);
+                    emit_load_scalar(&mut self.st.asm, X10, X10, idx_elem_size, false);
+                    let from_b_lbl = self.st.asm.new_label();
+                    let load_lbl = self.st.asm.new_label();
+                    self.st.asm.mov_imm64(X12, a_count);
+                    self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X10, rm: X12 });
+                    self.st.asm.b_cond_label(Cond::Cs, from_b_lbl);
+                    self.st.asm.mov_imm64(X12, elem_size);
+                    self.st.asm.emit(Inst::Madd { width: Width::W64, rd: X10, rn: X10, rm: X12, ra: X14 });
+                    self.st.asm.b_label(load_lbl);
+                    self.st.asm.bind(from_b_lbl);
+                    self.st.asm.emit(Inst::SubReg {
+                        width: Width::W64, rd: X10, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0,
+                    });
+                    self.st.asm.mov_imm64(X12, elem_size);
+                    self.st.asm.emit(Inst::Madd { width: Width::W64, rd: X10, rn: X10, rm: X12, ra: X15 });
+                    self.st.asm.bind(load_lbl);
+                    emit_load_scalar(&mut self.st.asm, X9, X10, elem_size, false);
+                    emit_add_imm_u64(&mut self.st.asm, X10, X13, i * elem_size, X12);
+                    emit_store_scalar(&mut self.st.asm, X9, X10, elem_size);
+                    i += 1;
+                }
+                if alias {
+                    emit_fp_rel_addr(&mut self.st.asm, X9, dst_slot.fp_offset);
+                    self.st.asm.emit(Inst::MovSp { width: Width::W64, rd: X10, rn: SP });
+                    emit_copy_inline(&mut self.st.asm, X9, X10, dst_slot.size);
+                    emit_add_sp(&mut self.st.asm, stage_sz);
+                }
+                Ok(())
+            }
+            VectorOp::Fold(bop, start, src) => {
+                let src_local = match src {
+                    Operand::Copy(l) => l,
+                    _ => return Err(String::from("error: Fold expects local source")),
+                };
+                let src_slot = self.local_slot(src_local)?;
+                let (elem_ty, elem_size, count, signed) = self.simd_info(src_slot.ty)?;
+                let is_float = matches!(
+                    self.st.types.view(elem_ty),
+                    View::Scalar(Ty::Float(_) | Ty::MaybeNan(_))
+                );
+                self.load_operand_scalar(X9, start)?;
+                emit_fp_rel_addr(&mut self.st.asm, X14, src_slot.fp_offset);
+                let mut i = 0u64;
+                while i < count {
+                    emit_add_imm_u64(&mut self.st.asm, X10, X14, i * elem_size, X12);
+                    emit_load_scalar(&mut self.st.asm, X10, X10, elem_size, signed);
+                    if is_float {
+                        let is_f32 = elem_size == 4;
+                        if is_f32 {
+                            self.st.asm.emit(Inst::FmovFromGpr32 { dd: D0, rn: X9 });
+                            self.st.asm.emit(Inst::FmovFromGpr32 { dd: D1, rn: X10 });
+                        } else {
+                            self.st.asm.emit(Inst::FmovFromGpr { dd: D0, rn: X9 });
+                            self.st.asm.emit(Inst::FmovFromGpr { dd: D1, rn: X10 });
+                        }
+                        match bop {
+                            BinaryOp::Add(_) => {
+                                if is_f32 {
+                                    self.st.asm.emit(Inst::Fadd32 { dd: D0, dn: D0, dm: D1 });
+                                } else {
+                                    self.st.asm.emit(Inst::Fadd { dd: D0, dn: D0, dm: D1 });
+                                }
+                            }
+                            BinaryOp::Mul(_) => {
+                                if is_f32 {
+                                    self.st.asm.emit(Inst::Fmul32 { dd: D0, dn: D0, dm: D1 });
+                                } else {
+                                    self.st.asm.emit(Inst::Fmul { dd: D0, dn: D0, dm: D1 });
+                                }
+                            }
+                            BinaryOp::Min(_) => self.st.asm.emit(Inst::Fminmax { dd: D0, dn: D0, dm: D1, is_f32, op: 3 }),
+                            BinaryOp::Max(_) => self.st.asm.emit(Inst::Fminmax { dd: D0, dn: D0, dm: D1, is_f32, op: 2 }),
+                            BinaryOp::Minimum(_) => self.st.asm.emit(Inst::Fminmax { dd: D0, dn: D0, dm: D1, is_f32, op: 1 }),
+                            BinaryOp::Maximum(_) => self.st.asm.emit(Inst::Fminmax { dd: D0, dn: D0, dm: D1, is_f32, op: 0 }),
+                            _ => return Err(format!("error: unsupported float Fold op: {bop:?}")),
+                        }
+                        if is_f32 {
+                            self.st.asm.emit(Inst::FmovToGpr32 { rd: X9, dn: D0 });
+                        } else {
+                            self.st.asm.emit(Inst::FmovToGpr { rd: X9, dn: D0 });
+                        }
+                    } else {
+                        match bop {
+                            BinaryOp::Add(_) => self.st.asm.emit(Inst::AddReg {
+                                width: Width::W64, rd: X9, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0,
+                            }),
+                            BinaryOp::Mul(_) => self.st.asm.emit(Inst::Mul {
+                                width: Width::W64, rd: X9, rn: X9, rm: X10,
+                            }),
+                            BinaryOp::BitAnd => self.st.asm.emit(Inst::AndReg {
+                                width: Width::W64, rd: X9, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0,
+                            }),
+                            BinaryOp::BitOr => self.st.asm.emit(Inst::OrrReg {
+                                width: Width::W64, rd: X9, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0,
+                            }),
+                            BinaryOp::BitXor => self.st.asm.emit(Inst::EorReg {
+                                width: Width::W64, rd: X9, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0,
+                            }),
+                            BinaryOp::Min(_) => {
+                                let cond = if signed { Cond::Lt } else { Cond::Cc };
+                                self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X10 });
+                                self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X9, rm: X10, cond });
+                            }
+                            BinaryOp::Max(_) => {
+                                let cond = if signed { Cond::Gt } else { Cond::Hi };
+                                self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X10 });
+                                self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X9, rn: X9, rm: X10, cond });
+                            }
+                            _ => return Err(format!("error: unsupported Fold op: {bop:?}")),
+                        }
+                        emit_normalize_int(&mut self.st.asm, X9, elem_size, signed);
+                    }
+                    i += 1;
+                }
+                self.store_scalar_to_local(X9, dst)
+            }
+            VectorOp::MaskedLoad(mask, ptr, fallback) => {
+                let (_elem, elem_size, count, _signed) = self.simd_info(dst_slot.ty)?;
+                let fb_local = match fallback {
+                    Operand::Copy(l) => l,
+                    _ => return Err(String::from("error: MaskedLoad expects local fallback")),
+                };
+                let fb_slot = self.local_slot(fb_local)?;
+                emit_fp_rel_addr(&mut self.st.asm, X13, dst_slot.fp_offset);
+                emit_fp_rel_addr(&mut self.st.asm, X14, fb_slot.fp_offset);
+                self.load_operand_scalar(X15, ptr)?;
+                let mut i = 0u64;
+                while i < count {
+                    let inactive = self.st.asm.new_label();
+                    let done = self.st.asm.new_label();
+                    match mask {
+                        Mask::TopBits(m) | Mask::TrueLanes(m) => {
+                            let m_local = match m {
+                                Operand::Copy(l) => l,
+                                _ => return Err(String::from("error: MaskedLoad mask expects local")),
+                            };
+                            let m_slot = self.local_slot(m_local)?;
+                            let (_me, m_elem_size, _mc, _ms) = self.simd_info(m_slot.ty)?;
+                            emit_fp_rel_addr(&mut self.st.asm, X11, m_slot.fp_offset);
+                            emit_add_imm_u64(&mut self.st.asm, X11, X11, i * m_elem_size, X12);
+                            emit_load_scalar(&mut self.st.asm, X11, X11, m_elem_size, false);
+                            self.st.asm.emit(Inst::LsrImm {
+                                width: Width::W64, rd: X11, rn: X11, shift: (m_elem_size * 8 - 1) as u8,
+                            });
+                            self.st.asm.cbz_label(Width::W64, X11, inactive);
+                        }
+                        Mask::SetBits(bits_op) => {
+                            self.load_operand_scalar(X11, bits_op)?;
+                            self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X12, imm16: 1, hw: 0 });
+                            self.st.asm.emit(Inst::LslImm { width: Width::W64, rd: X12, rn: X12, shift: i as u8 });
+                            self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X11, rn: X11, rm: X12, shift: Shift::Lsl, amount: 0 });
+                            self.st.asm.cbz_label(Width::W64, X11, inactive);
+                        }
+                        Mask::FirstLanes(n_op) => {
+                            self.load_operand_scalar(X11, n_op)?;
+                            self.st.asm.mov_imm64(X12, i);
+                            self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X12, rm: X11 });
+                            self.st.asm.b_cond_label(Cond::Cs, inactive);
+                        }
+                    }
+                    emit_add_imm_u64(&mut self.st.asm, X9, X15, i * elem_size, X12);
+                    emit_load_scalar(&mut self.st.asm, X9, X9, elem_size, false);
+                    self.st.asm.b_label(done);
+                    self.st.asm.bind(inactive);
+                    emit_add_imm_u64(&mut self.st.asm, X9, X14, i * elem_size, X12);
+                    emit_load_scalar(&mut self.st.asm, X9, X9, elem_size, false);
+                    self.st.asm.bind(done);
+                    emit_add_imm_u64(&mut self.st.asm, X10, X13, i * elem_size, X12);
+                    emit_store_scalar(&mut self.st.asm, X9, X10, elem_size);
+                    i += 1;
+                }
+                Ok(())
+            }
+            VectorOp::MaskedStore(mask, ptr, val) => {
+                let val_local = match val {
+                    Operand::Copy(l) => l,
+                    _ => return Err(String::from("error: MaskedStore expects local value")),
+                };
+                let val_slot = self.local_slot(val_local)?;
+                let (_elem, elem_size, count, _signed) = self.simd_info(val_slot.ty)?;
+                emit_fp_rel_addr(&mut self.st.asm, X14, val_slot.fp_offset);
+                self.load_operand_scalar(X15, ptr)?;
+                let mut i = 0u64;
+                while i < count {
+                    let skip = self.st.asm.new_label();
+                    match mask {
+                        Mask::TopBits(m) | Mask::TrueLanes(m) => {
+                            let m_local = match m {
+                                Operand::Copy(l) => l,
+                                _ => return Err(String::from("error: MaskedStore mask expects local")),
+                            };
+                            let m_slot = self.local_slot(m_local)?;
+                            let (_me, m_elem_size, _mc, _ms) = self.simd_info(m_slot.ty)?;
+                            emit_fp_rel_addr(&mut self.st.asm, X11, m_slot.fp_offset);
+                            emit_add_imm_u64(&mut self.st.asm, X11, X11, i * m_elem_size, X12);
+                            emit_load_scalar(&mut self.st.asm, X11, X11, m_elem_size, false);
+                            self.st.asm.emit(Inst::LsrImm {
+                                width: Width::W64, rd: X11, rn: X11, shift: (m_elem_size * 8 - 1) as u8,
+                            });
+                            self.st.asm.cbz_label(Width::W64, X11, skip);
+                        }
+                        Mask::SetBits(bits_op) => {
+                            self.load_operand_scalar(X11, bits_op)?;
+                            self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X12, imm16: 1, hw: 0 });
+                            self.st.asm.emit(Inst::LslImm { width: Width::W64, rd: X12, rn: X12, shift: i as u8 });
+                            self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X11, rn: X11, rm: X12, shift: Shift::Lsl, amount: 0 });
+                            self.st.asm.cbz_label(Width::W64, X11, skip);
+                        }
+                        Mask::FirstLanes(n_op) => {
+                            self.load_operand_scalar(X11, n_op)?;
+                            self.st.asm.mov_imm64(X12, i);
+                            self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X12, rm: X11 });
+                            self.st.asm.b_cond_label(Cond::Cs, skip);
+                        }
+                    }
+                    emit_add_imm_u64(&mut self.st.asm, X9, X14, i * elem_size, X12);
+                    emit_load_scalar(&mut self.st.asm, X9, X9, elem_size, false);
+                    emit_add_imm_u64(&mut self.st.asm, X10, X15, i * elem_size, X12);
+                    emit_store_scalar(&mut self.st.asm, X9, X10, elem_size);
+                    self.st.asm.bind(skip);
+                    i += 1;
+                }
+                Ok(())
+            }
+            other => Err(format!("error: unsupported SIMD VectorOp in baseline AArch64: {other:?}")),
         }
     }
 
@@ -2771,41 +3780,25 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 }
                 self.store_scalar_to_local(X9, dst)
             }
-            Rvalue::Cast(from_ty, to_ty, op)
-            | Rvalue::TruncatingCast(from_ty, to_ty, op)
-            | Rvalue::BitCast(from_ty, to_ty, op) => {
+            Rvalue::BitCast(from_ty, to_ty, op) => {
                 let cfrom = self.resolve_ty(from_ty)?;
                 let cto = self.resolve_ty(to_ty)?;
                 let from_lay = layout_of(self.st.types, cfrom)?;
                 let to_lay = layout_of(self.st.types, cto)?;
-                let from_signed = is_signed_scalar(self.st.types, cfrom);
                 if from_lay.size() <= 8 && to_lay.size() <= 8 {
                     self.load_operand_scalar(X9, op)?;
-                    // Re-normalize from source width/signedness, then mask to target width.
-                    emit_normalize_int(&mut self.st.asm, X9, from_lay.size(), from_signed);
-                    let to_signed = is_signed_scalar(self.st.types, cto);
-                    emit_normalize_int(&mut self.st.asm, X9, to_lay.size(), to_signed);
-                    self.store_scalar_to_local(X9, dst)
-                } else if from_lay.size() <= 8 && to_lay.size() == 16 {
-                    self.load_operand_scalar(X9, op)?;
-                    emit_normalize_int(&mut self.st.asm, X9, from_lay.size(), from_signed);
-                    if from_signed {
-                        self.st.asm.emit(Inst::AsrImm { width: Width::W64, rd: X10, rn: X9, shift: 63 });
-                    } else {
-                        self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X10, imm16: 0, hw: 0 });
+                    if from_lay.size() < to_lay.size() {
+                        emit_normalize_int(&mut self.st.asm, X9, from_lay.size(), false);
                     }
-                    self.store_pair_to_local(X9, X10, dst)
-                } else if from_lay.size() == 16 && to_lay.size() <= 8 {
-                    self.load_operand_pair(X9, X10, op)?;
-                    let to_signed = is_signed_scalar(self.st.types, cto);
-                    emit_normalize_int(&mut self.st.asm, X9, to_lay.size(), to_signed);
                     self.store_scalar_to_local(X9, dst)
                 } else {
                     emit_fp_rel_addr(&mut self.st.asm, X9, dst_slot.fp_offset);
                     self.store_operand_to_addr(X9, op)
                 }
             }
-            Rvalue::RoundingCast(_mode, from_ty, to_ty, op) => {
+            Rvalue::Cast(from_ty, to_ty, op)
+            | Rvalue::TruncatingCast(from_ty, to_ty, op)
+            | Rvalue::RoundingCast(_, from_ty, to_ty, op) => {
                 let cfrom = self.resolve_ty(from_ty)?;
                 let cto = self.resolve_ty(to_ty)?;
                 let from_lay = layout_of(self.st.types, cfrom)?;
@@ -2866,11 +3859,27 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                     }
                     emit_normalize_int(&mut self.st.asm, X9, to_lay.size(), to_signed);
                     self.store_scalar_to_local(X9, dst)
-                } else {
+                } else if from_lay.size() <= 8 && to_lay.size() <= 8 {
                     self.load_operand_scalar(X9, op)?;
                     emit_normalize_int(&mut self.st.asm, X9, from_lay.size(), from_signed);
                     emit_normalize_int(&mut self.st.asm, X9, to_lay.size(), to_signed);
                     self.store_scalar_to_local(X9, dst)
+                } else if from_lay.size() <= 8 && to_lay.size() == 16 {
+                    self.load_operand_scalar(X9, op)?;
+                    emit_normalize_int(&mut self.st.asm, X9, from_lay.size(), from_signed);
+                    if from_signed {
+                        self.st.asm.emit(Inst::AsrImm { width: Width::W64, rd: X10, rn: X9, shift: 63 });
+                    } else {
+                        self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X10, imm16: 0, hw: 0 });
+                    }
+                    self.store_pair_to_local(X9, X10, dst)
+                } else if from_lay.size() == 16 && to_lay.size() <= 8 {
+                    self.load_operand_pair(X9, X10, op)?;
+                    emit_normalize_int(&mut self.st.asm, X9, to_lay.size(), to_signed);
+                    self.store_scalar_to_local(X9, dst)
+                } else {
+                    emit_fp_rel_addr(&mut self.st.asm, X9, dst_slot.fp_offset);
+                    self.store_operand_to_addr(X9, op)
                 }
             }
             Rvalue::SaturatingCast(from_ty, to_ty, op) => {
