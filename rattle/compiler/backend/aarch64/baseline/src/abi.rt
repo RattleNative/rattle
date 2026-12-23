@@ -649,17 +649,15 @@ pub fn compute_func_abi(
     let mut gpr_picked = 0u8;
     let mut fpr_picked = 0u8;
 
-    // Pick top 8 GPR candidates (X19..=X26; never X28 TLS).
-    // Require weight >= 4 (or >= 2 if non-temp) so tiny leaf functions avoid prologue overhead.
+    // Pick top 8 non-temp GPR candidates (X19..=X26; never X28 TLS); single-block GPR temps use X0..=X7 instead.
     while gpr_picked < 8 {
         let mut best_idx: Option<usize> = None;
-        let mut best_w = 0u64;
+        let mut best_w = 1u64; // require weight >= 2
         let mut idx = 0;
         while idx < n_locals {
-            let min_w = if temp_uses[idx] == 0 { 2u64 } else { 4u64 };
             if matches!(homes[idx], LocalHome::Stack)
                 && !scan.disqualified[idx]
-                && scan.weights[idx] >= min_w
+                && temp_uses[idx] == 0
                 && scan.weights[idx] > best_w
             {
                 let (cty, sz, _) = local_meta[idx];
