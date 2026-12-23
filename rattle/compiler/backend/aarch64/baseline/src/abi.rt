@@ -95,6 +95,8 @@ pub struct LocalSlot {
     pub temp_uses: u32,
     /// True if local is never mutated after initialization (safe for zero-instruction copy aliasing).
     pub immutable: bool,
+    /// True if local is never read or disqualified.
+    pub unused: bool,
 }
 
 /// Complete frame and calling-convention layout for one concrete function instance.
@@ -255,6 +257,7 @@ fn scan_storage(
                     home: LocalHome::Stack,
                     temp_uses: 0,
                     immutable: false,
+                    unused: false,
                 });
                 scan_storage(inner, env, types, cursor, slots)?;
             }
@@ -371,6 +374,7 @@ struct UseScan {
     def_count: Vec<u32>,
     def_body: Vec<u32>,
     use_count: Vec<u32>,
+    hot_uses: Vec<u32>,
     temp_ok: Vec<bool>,
     next_body_id: u32,
 }
@@ -389,6 +393,7 @@ impl UseScan {
             def_count: vec![0u32; n_locals],
             def_body: vec![0u32; n_locals],
             use_count: vec![0u32; n_locals],
+            hot_uses: vec![0u32; n_locals],
             temp_ok,
             next_body_id: 0,
         }
@@ -412,6 +417,9 @@ impl UseScan {
         if idx < self.weights.len() {
             self.weights[idx] = self.weights[idx].saturating_add(w);
             self.use_count[idx] = self.use_count[idx].saturating_add(1);
+            if w > 0 {
+                self.hot_uses[idx] = self.hot_uses[idx].saturating_add(1);
+            }
             if self.def_count[idx] != 1 || self.def_body[idx] != body_id {
                 self.temp_ok[idx] = false;
             }
@@ -544,16 +552,16 @@ impl UseScan {
     /// Loop-weighted reference & single-region temporary analyzer.
     /// Regions match `lower.rt` flush boundaries exactly so no `temp_uses > 0`
     /// local can ever cross a `flush_all_caches()` point.
-    fn scan_body(&mut self, body: Body<'_>, loop_depth: u32) {
+    fn scan_body(&mut self, body: Body<'_>, loop_depth: u32, cold: bool) {
         let my_body = self.next_body_id;
         self.next_body_id += 1;
-        let _ = self.scan_body_with_id(body, my_body, loop_depth);
+        let _ = self.scan_body_with_id(body, my_body, loop_depth, cold);
     }
 
-    fn scan_body_with_id(&mut self, body: Body<'_>, my_body: u32, loop_depth: u32) -> u32 {
+    fn scan_body_with_id(&mut self, body: Body<'_>, my_body: u32, loop_depth: u32, cold: bool) -> u32 {
         let mut cur_body = my_body;
         let shift = if loop_depth > 6 { 6 } else { loop_depth } * 3;
-        let w = 1u64 << shift;
+        let w = if cold { 0u64 } else { 1u64 << shift };
         let mut it = body;
         while let Some(stmt) = it.next() {
             match stmt {
@@ -656,18 +664,18 @@ impl UseScan {
                 }
                 Statement::WithStorage(local, _, inner) => {
                     self.record_def(local, cur_body, w);
-                    cur_body = self.scan_body_with_id(inner, cur_body, loop_depth);
+                    cur_body = self.scan_body_with_id(inner, cur_body, loop_depth, cold);
                 }
                 Statement::WithWitness(op, _, _, _, inner) => {
                     self.use_op(op, cur_body, w);
-                    cur_body = self.scan_body_with_id(inner, cur_body, loop_depth);
+                    cur_body = self.scan_body_with_id(inner, cur_body, loop_depth, cold);
                 }
                 Statement::Cond(test, t, f) => {
                     self.use_op(test, cur_body, w);
                     let cold_true = body_is_empty(f.clone()) && body_always_diverges(t.clone());
                     let cold_false = body_is_empty(t.clone()) && body_always_diverges(f.clone());
-                    self.scan_body(t, loop_depth);
-                    self.scan_body(f, loop_depth);
+                    self.scan_body(t, loop_depth, cold || cold_true);
+                    self.scan_body(f, loop_depth, cold || cold_false);
                     if !cold_true && !cold_false {
                         cur_body = self.next_body_id;
                         self.next_body_id += 1;
@@ -675,25 +683,25 @@ impl UseScan {
                 }
                 Statement::Switch(test, arms, otherwise) => {
                     self.use_op(test, cur_body, w);
-                    self.scan_body(otherwise, loop_depth);
+                    self.scan_body(otherwise, loop_depth, cold);
                     let mut ait = arms;
                     while let Some(arm) = ait.next() {
-                        self.scan_body(arm.body, loop_depth);
+                        self.scan_body(arm.body, loop_depth, cold);
                     }
                     cur_body = self.next_body_id;
                     self.next_body_id += 1;
                 }
                 Statement::Block(inner) => {
                     if !body_exits_to_depth(inner.clone(), 0) {
-                        cur_body = self.scan_body_with_id(inner, cur_body, loop_depth);
+                        cur_body = self.scan_body_with_id(inner, cur_body, loop_depth, cold);
                     } else {
-                        self.scan_body(inner, loop_depth);
+                        self.scan_body(inner, loop_depth, cold);
                         cur_body = self.next_body_id;
                         self.next_body_id += 1;
                     }
                 }
                 Statement::Loop(inner) => {
-                    self.scan_body(inner, loop_depth + 1);
+                    self.scan_body(inner, loop_depth + 1, cold);
                     cur_body = self.next_body_id;
                     self.next_body_id += 1;
                 }
@@ -763,7 +771,7 @@ pub fn compute_func_abi(
         }
         pw += 1;
     }
-    scan.scan_body(func.body.clone(), 0);
+    scan.scan_body(func.body.clone(), 0, false);
 
     let mut temp_uses = vec![0u32; n_locals];
     let mut ti = 0;
@@ -791,6 +799,7 @@ pub fn compute_func_abi(
             if matches!(homes[idx], LocalHome::Stack)
                 && !scan.disqualified[idx]
                 && temp_uses[idx] == 0
+                && scan.hot_uses[idx] > 0
                 && scan.weights[idx] > best_w
             {
                 let (cty, sz, _) = local_meta[idx];
@@ -831,6 +840,7 @@ pub fn compute_func_abi(
             if matches!(homes[idx], LocalHome::Stack)
                 && !scan.disqualified[idx]
                 && temp_uses[idx] == 0
+                && scan.hot_uses[idx] > 0
                 && scan.weights[idx] > best_w
             {
                 let (cty, sz, _) = local_meta[idx];
@@ -896,6 +906,7 @@ pub fn compute_func_abi(
         let immutable = !scan.disqualified[li]
             && ((li < params.len() && scan.def_count[li] == 0)
                 || (li >= params.len() && scan.def_count[li] == 1));
+        let unused = scan.use_count[li] == 0 && !scan.disqualified[li];
         locals.push(LocalSlot {
             ty: cty,
             size: sz,
@@ -904,6 +915,7 @@ pub fn compute_func_abi(
             home,
             temp_uses: temp_uses[li],
             immutable,
+            unused,
         });
         li += 1;
     }
