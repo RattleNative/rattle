@@ -81,6 +81,24 @@ pub struct Retry {
     pub error: BuildError,
 }
 
+/// Runs whole-program MIR passes and the MIR optimizer, returning optimized MIR crates.
+pub fn optimize_mir<level l>(
+    program: Program<'_>,
+    pool: &Pool,
+) -> Result<Vec<Unit>, BuildError>
+where
+    l >= 1,
+    logic l
+{
+    let mut config = Config::mir_only();
+    let units = passes::run(config.passes(), program, pool)?;
+    let profile = profile::Profile::none();
+    let outgrown = Outgrown::none();
+    let optimizer = config.optimizer_mut();
+    let optimized = optimize::run(units, optimizer, program, &profile, &outgrown, pool)?;
+    Ok(optimized.units.into_vec())
+}
+
 /// Builds the program. An optimization mustn't fail a build, so a failure is tried again with less,
 /// as far as [`Config`] has something to give up.
 ///

@@ -862,53 +862,58 @@ fn emit_copy_inline(asm: &mut Assembler, dst: Reg, src: Reg, size: u64) {
         return;
     }
     if size == 16 {
-        asm.emit(Inst::Ldr {
-            width: Width::W64,
-            rt: X12,
-            addr: MemAddr::UnsignedOffset { base: src, offset: 0 },
-        });
-        asm.emit(Inst::Ldr {
-            width: Width::W64,
-            rt: X13,
-            addr: MemAddr::UnsignedOffset { base: src, offset: 8 },
-        });
-        asm.emit(Inst::Str {
-            width: Width::W64,
-            rt: X12,
-            addr: MemAddr::UnsignedOffset { base: dst, offset: 0 },
-        });
-        asm.emit(Inst::Str {
-            width: Width::W64,
-            rt: X13,
-            addr: MemAddr::UnsignedOffset { base: dst, offset: 8 },
-        });
+        asm.emit(Inst::Ldp { width: Width::W64, rt1: X12, rt2: X13, base: src, offset: 0, mode: PairMode::SignedOffset });
+        asm.emit(Inst::Stp { width: Width::W64, rt1: X12, rt2: X13, base: dst, offset: 0, mode: PairMode::SignedOffset });
         return;
     }
-    // General byte-copy loop using X12 (dst cursor), X13 (src cursor), X14 (count), X15 (tmp byte).
-    // If dst == X12 etc., callers pass X9/X10/X11.
+    if size == 24 {
+        asm.emit(Inst::Ldp { width: Width::W64, rt1: X12, rt2: X13, base: src, offset: 0, mode: PairMode::SignedOffset });
+        asm.emit(Inst::Stp { width: Width::W64, rt1: X12, rt2: X13, base: dst, offset: 0, mode: PairMode::SignedOffset });
+        asm.emit(Inst::Ldr { width: Width::W64, rt: X12, addr: MemAddr::UnsignedOffset { base: src, offset: 16 } });
+        asm.emit(Inst::Str { width: Width::W64, rt: X12, addr: MemAddr::UnsignedOffset { base: dst, offset: 16 } });
+        return;
+    }
+    if size == 32 || size == 48 || size == 64 {
+        let mut off: i16 = 0;
+        while (off as u64) < size {
+            asm.emit(Inst::Ldp { width: Width::W64, rt1: X12, rt2: X13, base: src, offset: off, mode: PairMode::SignedOffset });
+            asm.emit(Inst::Stp { width: Width::W64, rt1: X12, rt2: X13, base: dst, offset: off, mode: PairMode::SignedOffset });
+            off += 16;
+        }
+        return;
+    }
+    // General fast copy: 16-byte LDP/STP loop + inline 8/4/2/1 tail.
     asm.emit(Inst::MovReg { width: Width::W64, rd: X12, rm: dst });
     asm.emit(Inst::MovReg { width: Width::W64, rd: X13, rm: src });
-    asm.mov_imm64(X14, size);
-    let lp = asm.label_here();
-    asm.emit(Inst::Ldrb {
-        rt: X15,
-        addr: MemAddr::PostIndex { base: X13, offset: 1 },
-    });
-    asm.emit(Inst::Strb {
-        rt: X15,
-        addr: MemAddr::PostIndex { base: X12, offset: 1 },
-    });
-    asm.emit(Inst::SubsImm {
-        width: Width::W64,
-        rd: X14,
-        rn: X14,
-        imm12: 1,
-        shift12: false,
-    });
-    asm.b_cond_label(Cond::Ne, lp);
+    let blocks = size / 16;
+    if blocks > 0 {
+        asm.mov_imm64(X14, blocks);
+        let lp = asm.label_here();
+        asm.emit(Inst::Ldp { width: Width::W64, rt1: X15, rt2: X17, base: X13, offset: 16, mode: PairMode::PostIndex });
+        asm.emit(Inst::Stp { width: Width::W64, rt1: X15, rt2: X17, base: X12, offset: 16, mode: PairMode::PostIndex });
+        asm.emit(Inst::SubsImm { width: Width::W64, rd: X14, rn: X14, imm12: 1, shift12: false });
+        asm.b_cond_label(Cond::Ne, lp);
+    }
+    let rem = size % 16;
+    if rem >= 8 {
+        asm.emit(Inst::Ldr { width: Width::W64, rt: X15, addr: MemAddr::PostIndex { base: X13, offset: 8 } });
+        asm.emit(Inst::Str { width: Width::W64, rt: X15, addr: MemAddr::PostIndex { base: X12, offset: 8 } });
+    }
+    if (rem & 4) != 0 {
+        asm.emit(Inst::Ldr { width: Width::W32, rt: X15, addr: MemAddr::PostIndex { base: X13, offset: 4 } });
+        asm.emit(Inst::Str { width: Width::W32, rt: X15, addr: MemAddr::PostIndex { base: X12, offset: 4 } });
+    }
+    if (rem & 2) != 0 {
+        asm.emit(Inst::Ldrh { rt: X15, addr: MemAddr::PostIndex { base: X13, offset: 2 } });
+        asm.emit(Inst::Strh { rt: X15, addr: MemAddr::PostIndex { base: X12, offset: 2 } });
+    }
+    if (rem & 1) != 0 {
+        asm.emit(Inst::Ldrb { rt: X15, addr: MemAddr::PostIndex { base: X13, offset: 1 } });
+        asm.emit(Inst::Strb { rt: X15, addr: MemAddr::PostIndex { base: X12, offset: 1 } });
+    }
 }
 
-/// Inline zero-fill loop clobbering `X12`, `X13`.
+/// Inline zero-fill using STP XZR, XZR + inline tail, clobbering `X12`, `X13`.
 fn emit_zero_inline(asm: &mut Assembler, dst: Reg, size: u64) {
     if size == 0 {
         return;
@@ -917,21 +922,45 @@ fn emit_zero_inline(asm: &mut Assembler, dst: Reg, size: u64) {
         emit_store_scalar(asm, XZR, dst, size);
         return;
     }
+    if size == 16 {
+        asm.emit(Inst::Stp { width: Width::W64, rt1: XZR, rt2: XZR, base: dst, offset: 0, mode: PairMode::SignedOffset });
+        return;
+    }
+    if size == 24 {
+        asm.emit(Inst::Stp { width: Width::W64, rt1: XZR, rt2: XZR, base: dst, offset: 0, mode: PairMode::SignedOffset });
+        asm.emit(Inst::Str { width: Width::W64, rt: XZR, addr: MemAddr::UnsignedOffset { base: dst, offset: 16 } });
+        return;
+    }
+    if size == 32 || size == 48 || size == 64 {
+        let mut off: i16 = 0;
+        while (off as u64) < size {
+            asm.emit(Inst::Stp { width: Width::W64, rt1: XZR, rt2: XZR, base: dst, offset: off, mode: PairMode::SignedOffset });
+            off += 16;
+        }
+        return;
+    }
     asm.emit(Inst::MovReg { width: Width::W64, rd: X12, rm: dst });
-    asm.mov_imm64(X13, size);
-    let lp = asm.label_here();
-    asm.emit(Inst::Strb {
-        rt: XZR,
-        addr: MemAddr::PostIndex { base: X12, offset: 1 },
-    });
-    asm.emit(Inst::SubsImm {
-        width: Width::W64,
-        rd: X13,
-        rn: X13,
-        imm12: 1,
-        shift12: false,
-    });
-    asm.b_cond_label(Cond::Ne, lp);
+    let blocks = size / 16;
+    if blocks > 0 {
+        asm.mov_imm64(X13, blocks);
+        let lp = asm.label_here();
+        asm.emit(Inst::Stp { width: Width::W64, rt1: XZR, rt2: XZR, base: X12, offset: 16, mode: PairMode::PostIndex });
+        asm.emit(Inst::SubsImm { width: Width::W64, rd: X13, rn: X13, imm12: 1, shift12: false });
+        asm.b_cond_label(Cond::Ne, lp);
+    }
+    let rem = size % 16;
+    if rem >= 8 {
+        asm.emit(Inst::Str { width: Width::W64, rt: XZR, addr: MemAddr::PostIndex { base: X12, offset: 8 } });
+    }
+    if (rem & 4) != 0 {
+        asm.emit(Inst::Str { width: Width::W32, rt: XZR, addr: MemAddr::PostIndex { base: X12, offset: 4 } });
+    }
+    if (rem & 2) != 0 {
+        asm.emit(Inst::Strh { rt: XZR, addr: MemAddr::PostIndex { base: X12, offset: 2 } });
+    }
+    if (rem & 1) != 0 {
+        asm.emit(Inst::Strb { rt: XZR, addr: MemAddr::PostIndex { base: X12, offset: 1 } });
+    }
 }
 
 /// Truncate or extend `rd` according to byte width `size` and signedness.
@@ -977,6 +1006,7 @@ struct FnCtx<'u, 't, 's> {
     epilogue: Label,
     scopes: Vec<ScopeEntry>,
     next_storage: usize,
+    sp_depth: u64,
 }
 
 impl<'u, 't, 's> FnCtx<'u, 't, 's> {
@@ -1007,6 +1037,15 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 let signed = is_signed_scalar(self.st.types, slot.ty);
                 if slot.fp_offset <= 256 && matches!(slot.size, 1 | 2 | 4 | 8) {
                     let mem = MemAddr::Unscaled { base: FP, offset: -(slot.fp_offset as i16) };
+                    emit_load_scalar_addr(&mut self.st.asm, rd, mem, slot.size, signed);
+                } else if self.sp_depth == 0
+                    && self.abi.frame_size >= slot.fp_offset
+                    && matches!(slot.size, 1 | 2 | 4 | 8)
+                    && (self.abi.frame_size - slot.fp_offset) % slot.size == 0
+                    && (self.abi.frame_size - slot.fp_offset) / slot.size <= 4095
+                {
+                    let sp_off = (self.abi.frame_size - slot.fp_offset) as u32;
+                    let mem = MemAddr::UnsignedOffset { base: SP, offset: sp_off };
                     emit_load_scalar_addr(&mut self.st.asm, rd, mem, slot.size, signed);
                 } else {
                     let addr_reg = X16;
@@ -1201,6 +1240,17 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
         }
         if slot.fp_offset <= 256 && matches!(slot.size, 1 | 2 | 4 | 8) {
             let mem = MemAddr::Unscaled { base: FP, offset: -(slot.fp_offset as i16) };
+            emit_store_scalar_addr(&mut self.st.asm, rs, mem, slot.size);
+            return Ok(());
+        }
+        if self.sp_depth == 0
+            && self.abi.frame_size >= slot.fp_offset
+            && matches!(slot.size, 1 | 2 | 4 | 8)
+            && (self.abi.frame_size - slot.fp_offset) % slot.size == 0
+            && (self.abi.frame_size - slot.fp_offset) / slot.size <= 4095
+        {
+            let sp_off = (self.abi.frame_size - slot.fp_offset) as u32;
+            let mem = MemAddr::UnsignedOffset { base: SP, offset: sp_off };
             emit_store_scalar_addr(&mut self.st.asm, rs, mem, slot.size);
             return Ok(());
         }
@@ -1538,10 +1588,22 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
             }
             Statement::Bulk(dst, op, args) => self.emit_bulk(dst, op, args),
             Statement::Call(dst, callee, args) => self.emit_call(dst, callee, args),
-            Statement::WithStorage(local, _ty, inner) => {
+            Statement::WithStorage(local, ty, inner) => {
                 let idx = self.next_storage;
                 self.next_storage += 1;
+                if idx >= self.abi.storage_slots.len() {
+                    return Err(String::from("error: WithStorage slot index out of bounds"));
+                }
                 let storage = self.abi.storage_slots[idx];
+                let cty = self.resolve_ty(ty)?;
+                let lay = layout_of(self.st.types, cty)?;
+                if storage.size != lay.size() {
+                    return Err(format!(
+                        "error: WithStorage slot size mismatch (expected {}, got {})",
+                        lay.size(),
+                        storage.size
+                    ));
+                }
                 emit_fp_rel_addr(&mut self.st.asm, X9, storage.fp_offset);
                 self.store_scalar_to_local(X9, local)?;
                 self.emit_body(inner)
@@ -3180,6 +3242,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
         let reg_tmp_base = align_up(next_stack, 8);
         let staging_size = align_up(reg_tmp_base + (reg_count as u64) * 8, 16);
         emit_sub_sp(&mut self.st.asm, staging_size);
+        self.sp_depth += staging_size;
 
         // Stage all argument pieces (evaluating FP-relative operands before clobbering X0..X7).
         let mut rg_idx = 0u64;
@@ -3297,6 +3360,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
         }
 
         emit_add_sp(&mut self.st.asm, staging_size);
+        self.sp_depth -= staging_size;
         Ok(())
     }
 
@@ -3364,6 +3428,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 (0u64, None)
             };
             emit_sub_sp(&mut self.st.asm, s_size);
+            self.sp_depth += s_size;
             // Resolve callee target into label or X15 FIRST (load_operand_scalar preserves X15 and X0..X7).
             let tgt = self.resolve_function_ref(callee)?;
             let mut j = 0;
@@ -3409,6 +3474,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
 
             let s_size = align_up(staging_off, 16);
             emit_sub_sp(&mut self.st.asm, s_size);
+            self.sp_depth += s_size;
 
             // Evaluate all arguments into staging slots (using only X9..X15).
             let mut ov_idx = 0u64;
@@ -3547,6 +3613,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
 
         // Restore SP.
         emit_add_sp(&mut self.st.asm, staging_size);
+        self.sp_depth -= staging_size;
         Ok(())
     }
 
@@ -6199,6 +6266,7 @@ fn compile_units_inner(
             epilogue,
             scopes: Vec::new(),
             next_storage: 0,
+            sp_depth: 0,
         };
         ctx.emit_prologue();
         ctx.emit_body(body).map_err(|e| format!("{e} [fn_idx={wi} fn_id={}]", id.to_bits()))?;

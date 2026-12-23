@@ -568,8 +568,29 @@ fn emit_memory_helpers(asm: &mut Assembler, rt: &Runtime) {
     asm.b_cond_label(Cond::Eq, copy_done);
     asm.b_cond_label(Cond::Hi, copy_bwd);
 
+    // Forward copy: fast 16-byte LDP/STP loop, 8-byte check, then 1-byte tail.
     asm.emit(Inst::MovReg { width: Width::W64, rd: X3, rm: X0 });
     asm.emit(Inst::MovReg { width: Width::W64, rd: X4, rm: X2 });
+    let copy_8 = asm.new_label();
+    let copy_1 = asm.new_label();
+    let copy_16_loop = asm.new_label();
+    asm.emit(Inst::CmpImm { width: Width::W64, rn: X4, imm12: 16, shift12: false });
+    asm.b_cond_label(Cond::Cc, copy_8);
+    asm.bind(copy_16_loop);
+    asm.emit(Inst::Ldp { width: Width::W64, rt1: X5, rt2: X9, base: X1, offset: 16, mode: PairMode::PostIndex });
+    asm.emit(Inst::Stp { width: Width::W64, rt1: X5, rt2: X9, base: X3, offset: 16, mode: PairMode::PostIndex });
+    asm.emit(Inst::SubImm { width: Width::W64, rd: X4, rn: X4, imm12: 16, shift12: false });
+    asm.emit(Inst::CmpImm { width: Width::W64, rn: X4, imm12: 16, shift12: false });
+    asm.b_cond_label(Cond::Cs, copy_16_loop);
+    asm.bind(copy_8);
+    asm.cbz_label(Width::W64, X4, copy_done);
+    asm.emit(Inst::CmpImm { width: Width::W64, rn: X4, imm12: 8, shift12: false });
+    asm.b_cond_label(Cond::Cc, copy_1);
+    asm.emit(Inst::Ldr { width: Width::W64, rt: X5, addr: MemAddr::PostIndex { base: X1, offset: 8 } });
+    asm.emit(Inst::Str { width: Width::W64, rt: X5, addr: MemAddr::PostIndex { base: X3, offset: 8 } });
+    asm.emit(Inst::SubImm { width: Width::W64, rd: X4, rn: X4, imm12: 8, shift12: false });
+    asm.cbz_label(Width::W64, X4, copy_done);
+    asm.bind(copy_1);
     asm.bind(copy_fwd_loop);
     asm.emit(Inst::Ldrb {
         rt: X5,
@@ -632,9 +653,25 @@ fn emit_memory_helpers(asm: &mut Assembler, rt: &Runtime) {
     asm.bind(rt.lbl_fill);
     let fill_done = asm.new_label();
     let fill_loop = asm.new_label();
+    let fill_16_loop = asm.new_label();
+    let fill_tail = asm.new_label();
     asm.cbz_label(Width::W64, X2, fill_done);
     asm.emit(Inst::MovReg { width: Width::W64, rd: X3, rm: X0 });
     asm.emit(Inst::MovReg { width: Width::W64, rd: X4, rm: X2 });
+    asm.emit(Inst::CmpImm { width: Width::W64, rn: X4, imm12: 16, shift12: false });
+    asm.b_cond_label(Cond::Cc, fill_tail);
+    // Replicate low byte of X1 into all 8 bytes of X5.
+    asm.emit(Inst::Uxtb { rd: X5, rn: X1 });
+    asm.emit(Inst::OrrReg { width: Width::W64, rd: X5, rn: X5, rm: X5, shift: Shift::Lsl, amount: 8 });
+    asm.emit(Inst::OrrReg { width: Width::W64, rd: X5, rn: X5, rm: X5, shift: Shift::Lsl, amount: 16 });
+    asm.emit(Inst::OrrReg { width: Width::W64, rd: X5, rn: X5, rm: X5, shift: Shift::Lsl, amount: 32 });
+    asm.bind(fill_16_loop);
+    asm.emit(Inst::Stp { width: Width::W64, rt1: X5, rt2: X5, base: X3, offset: 16, mode: PairMode::PostIndex });
+    asm.emit(Inst::SubImm { width: Width::W64, rd: X4, rn: X4, imm12: 16, shift12: false });
+    asm.emit(Inst::CmpImm { width: Width::W64, rn: X4, imm12: 16, shift12: false });
+    asm.b_cond_label(Cond::Cs, fill_16_loop);
+    asm.cbz_label(Width::W64, X4, fill_done);
+    asm.bind(fill_tail);
     asm.bind(fill_loop);
     asm.emit(Inst::Strb {
         rt: X1,

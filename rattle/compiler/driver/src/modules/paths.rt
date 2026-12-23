@@ -204,8 +204,23 @@ fn plainly_within(top: &str, start: &str, written: &str) -> Option<String> {
     within(top, start, written).filter(|_| !written.contains("\\"))
 }
 
+fn last_separator(path: &str) -> Option<usize> {
+    let bytes = path.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == b'/' || bytes[i] == b'\\' {
+            return Some(i);
+        }
+    }
+    None
+}
+
 pub(super) fn folder_of(path: &str) -> &str {
-    path.rsplit_once('/').map_or(".", |parts| parts.0)
+    match last_separator(path) {
+        Some(idx) => &path[..idx],
+        None => ".",
+    }
 }
 
 /// The path from a folder, with no `.` or `..` after `top`, unless it leaves `top`. So a crate reads only its
@@ -216,11 +231,14 @@ pub(super) fn within(top: &str, folder: &str, written: &str) -> Option<String> {
         match part {
             "" => return None,
             "." => {}
-            ".." => path = String::from(path.as_str().rsplit_once('/')?.0),
+            ".." => {
+                let idx = last_separator(path.as_str())?;
+                path = String::from(&path.as_str()[..idx]);
+            }
             _ => path = format!("{path}/{part}"),
         }
         let below = path.as_str().strip_prefix(top)?;
-        if !below.is_empty() && !below.starts_with("/") {
+        if !below.is_empty() && !below.starts_with("/") && !below.starts_with("\\") {
             return None;
         }
     }

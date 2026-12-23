@@ -241,11 +241,12 @@ fn scan_storage(
                 scan_storage(f, env, types, cursor, slots)?;
             }
             Statement::Switch(_, arms, otherwise) => {
+                // Must match lower.rt::emit_stmt traversal order (otherwise before arms).
+                scan_storage(otherwise, env, types, cursor, slots)?;
                 let mut ait = arms;
                 while let Some(arm) = ait.next() {
                     scan_storage(arm.body, env, types, cursor, slots)?;
                 }
-                scan_storage(otherwise, env, types, cursor, slots)?;
             }
             _ => {}
         }

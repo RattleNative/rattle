@@ -395,8 +395,21 @@ fn by_folder(modules: &[Module]) -> (Vec<String>, HashMap<String, Vec<usize>>) {
         if let Some(module) = modules.get(position) {
             let own = module.folder();
             join(own, position, &mut paths, &mut members);
+            let parent = {
+                let bytes = own.as_bytes();
+                let mut i = bytes.len();
+                let mut found = ".";
+                while i > 0 {
+                    i -= 1;
+                    if bytes[i] == b'/' || bytes[i] == b'\\' {
+                        found = &own[..i];
+                        break;
+                    }
+                }
+                found
+            };
             join(
-                own.rsplit_once('/').map_or(".", |parts| parts.0),
+                parent,
                 position,
                 &mut paths,
                 &mut members,

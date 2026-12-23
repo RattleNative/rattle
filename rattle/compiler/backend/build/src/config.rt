@@ -147,6 +147,27 @@ impl Config {
         self.uses_copies
     }
 
+    /// Runs whole-program MIR optimization without committing to x86-64 code generation.
+    pub fn mir_only() -> Config {
+        let budget = Budget {
+            specializes_pointers: false,
+            ..Budget::large()
+        };
+        Config {
+            passes: WHOLE_PROGRAM_PASSES,
+            optimizer: Some(Optimizer {
+                scope: Scope::WholeProgram,
+                budget,
+                removes_atomics: true,
+                rewrites: true,
+                is_for_library: false,
+            }),
+            generator: Generator::Baseline,
+            optimizes_library: false,
+            uses_copies: false,
+        }
+    }
+
     pub(crate) fn passes(&self) -> &'static [Pass] {
         self.passes
     }

@@ -6,7 +6,7 @@
 ghost { from Rattle.codegen.specs.Crate use Crate };
 ghost { from std.List use List };
 
-use codegen::Unit;
+use codegen::{Named, Unit};
 use std::marker::Model;
 
 /// A stage that changes nothing copies nothing.
@@ -29,6 +29,27 @@ impl Units<'_> {
         match self {
             Units::Given(units) => units,
             Units::Changed(units) => units.as_slice(),
+        }
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<Unit> {
+        match self {
+            Units::Changed(units) => units,
+            Units::Given(units) => {
+                let mut out = Vec::with_capacity(units.len());
+                for u in units {
+                    let mut fns = Vec::with_capacity(u.functions().len());
+                    for f in u.functions() {
+                        fns.push(Named::new(f.id(), f.name().clone(), f.item().clone()));
+                    }
+                    let mut decls = Vec::with_capacity(u.declarations().len());
+                    for d in u.declarations() {
+                        decls.push(Named::new(d.id(), d.name().clone(), d.item().clone()));
+                    }
+                    out.push(Unit::new(fns, decls));
+                }
+                out
+            }
         }
     }
 }

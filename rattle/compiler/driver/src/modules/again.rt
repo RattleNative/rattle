@@ -65,7 +65,7 @@ impl Session {
         );
         known.insert(old.id(), old.contents.clone());
 
-        let top = root.rsplit_once('/').map_or(".", |(folder, _)| folder);
+        let top = super::paths::folder_of(root);
         let Ok((module, is_new)) = read(files, top, &old.place, &self.configuration, &known) else {
             return Err(Change::Structure);
         };

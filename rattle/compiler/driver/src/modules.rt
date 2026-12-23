@@ -343,7 +343,7 @@ impl Session {
     ) -> Result<(), (String, LoadError)>
         requires never_panics { (call : _) (it : _) (path : _) → F-Files.read-allows call it path panic → ⊥ }
     {
-        let folder = root.rsplit_once('/').map_or(".", |(folder, _)| folder);
+        let folder = paths::folder_of(root);
         let mut next = vec![Place {
             id: ItemId::root(self.name.as_str()),
             path: String::from(root),

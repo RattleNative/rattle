@@ -91,7 +91,11 @@ fn build_listed<'a>(
     steps::check_versions(&build.versions)?;
 
     if arguments.target == Target::Aarch64Macos {
-        whole::write_aarch64_macos(arguments, &build.bodies)?;
+        if matches!(arguments.level(), Level::O3) {
+            pool.grow(most_threads, started);
+            pool.set_brief(false);
+        }
+        whole::write_aarch64_macos(arguments, &build.bodies, pool)?;
         return note_unproved();
     }
 
