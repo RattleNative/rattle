@@ -16,7 +16,7 @@ Research preview. Not maintained and not accepting contributions.
 
 ### Verified Milestones
 
-- **Windows x86-64 (Phase 1 M1–M6)**:
+- **Windows x86-64 (Phase 1 M1–M7)**:
   - Ported AnTT to Windows and implemented PE32+ output and Win64 runtime support (`bootstrap.exe`).
   - Added `rattle.exe` + `antt_facade.dll` FFI integration and Win64 filesystem/process syscalls (`FILE_FLAG_BACKUP_SEMANTICS`, `sys_mkdir`, `sys_open`, `sys_stat`, `sys_rename`, `sys_unlink`, `sys_rmdir`).
   - Verified the full 42-library AnTT proof pipeline (`RattleLinuxHost` / `:linux_logic`) and multi-crate `interface` → `contracts` → `theorem` → `typing` → `verdict --mir` + `mir` / `interpret` (`returned 42`) natively on Windows 11 x64.
@@ -24,7 +24,11 @@ Research preview. Not maintained and not accepting contributions.
     - `tests/first_programs`: `bank` (132 KiB, 1303 ms build, 36 ms run), `rpn` (156 KiB, 1308 ms, 34 ms), `settings_parser` (140 KiB, 1304 ms, 37 ms), `fraction_arithmetic` (156 KiB, 1289 ms, 34 ms), and `word_frequency` (160 KiB, 1313 ms, 22 ms) — all exited 0 with exact `expected.txt` output match.
     - `tests/programs` (pure Rattle with contracts & stdio/filesystem syscalls): `cat` (60 KiB, 1242 ms, exit 0, 24 B stdin→stdout match), `head` (96 KiB, 1256 ms, exit 0, 11 B first-line match), `cp` (96 KiB, 1253 ms, exit 1 on missing `in`, exit 0 on 28 B `in`→`out` match), and `save` (92 KiB, 1244 ms, exit 0, 24 B stdin→`out` match).
   - **Phase 1 M6**: Added `Unlinked::link_windows`, direct `rattle.exe verdict --target x86_64-windows` (verified fresh multi-crate proof pipeline → `app-proved.exe`, 57,344 B, `exit 42`, `17.40 s`), Windows `-O3` (`rattle.exe build -O3 --unproved --target x86_64-windows` on `bank`, `6.06 s`, 147,456 B, exact `expected.txt` match), and **4/4 multi-threaded concurrency suite** (`counter` exit 200 / 110,592 B, `forks` exit 3 / 106,496 B, `mutex` exit 0 / exact output / 122,880 B, `dekker` exit 0 / 98,304 B).
-- **macOS ARM64 (Phase 2 M1–M6)**:
+  - **Phase 1 M7 (Flagship `zlib` `faster` variant, 19 crates)**:
+    - Dev builds: `round_trip` (`1.77 s`, 167,936 B, levels `0..=10` exit 0), `compress` (`1.43 s`, 151,552 B, **11.61 MiB/s**, 1 MiB → 3,657 B), `decompress` (`1.38 s`, 114,688 B, **23.01 MiB/s**, exact SHA-256).
+    - `-O3` builds: `round_trip` (`2.42 s`, 253,952 B, levels `0..=10` exit 0), `compress` (`2.34 s`, 233,472 B, **15.18 MiB/s**, 1 MiB → 3,657 B), `decompress` (`1.89 s`, 135,168 B, **17.06 MiB/s**, exact SHA-256).
+    - Verified bidirectional RFC 1950/1951 interoperability with Python `zlib.decompress` and `zlib.compress` (`sha256=e5a43455616a6040`).
+- **macOS ARM64 (Phase 2 M1–M7)**:
   - Implemented the native AArch64 instruction encoder, 16 KiB Mach-O emitter with multi-dylib `LC_DYLD_CHAINED_FIXUPS`, and embedded ad-hoc `LC_CODE_SIGNATURE` via pure-Rattle SHA-256 (no `codesign`).
   - Built the native AArch64 baseline MIR compiler (`rattle-arm64`) and full Darwin ARM64 runtime (TLS, dyld args, static init fixups, detached pthreads, ulock wait/wake, stat/errno/openat/`getdirentries64`/`nanosleep`/`getpid`/`_sysconf` `sched_getaffinity` translation, `dyn` trait vtables, scalar SIMD fallback, 128-bit arithmetic and `Wide` intrinsics, FP ops, `±4 GiB` `ADRP+ADD+BLR` long calls), passing `std_full.rt` natively without `codesign`.
   - Verified full Apple Silicon native end-to-end compilation (Phase 2 M3): self-hosted `rattle-arm64-mac` (56 crates, 2.7 MB) and 76-crate `bootstrap-arm64` (50 MB, `--threads 4`) compiled `core` → `os` → `access` → `global` → `alloc` → `heap` → `std` → `std_full.rt` natively on macOS ARM64 into a 533 KiB self-signed Mach-O that passed all checks (`heap: ok`, `threads: total=2000`, `arg=hello-arg`, `fs: ok`, exit 0) with zero `codesign` or external tools.
@@ -37,6 +41,12 @@ Research preview. Not maintained and not accepting contributions.
     - **Direct `rattle verdict --target aarch64-macos`**: emits self-signed Apple Silicon Mach-O directly from verified AnTT theorems (`1.29–2.74 s`, 49 KiB, `exit 42`, zero `codesign`).
     - **Prebuilt stdlib (`.rti`/`.rtc`/`.rtb`)**: building `core..std` once reduces incremental user builds by **~18–19.5×** (`bank`: `21.81 s` → **`1.12 s`**, `rpn`: `22.13 s` → **`1.23 s`**).
     - **4/4 multi-threaded concurrency suite** on Apple Silicon macOS (zero `codesign`): `counter` (`1.06 s` build, `164.6 ms` run, 290 KiB, exit 200), `forks` (`1.02 s`, `198.0 ms`, 258 KiB, exit 3), `mutex` (`1.14 s`, `196.9 ms`, 403 KiB, exit 0, exact output), `dekker` (`1.03 s`, `196.3 ms`, 258 KiB, exit 0).
+  - **Phase 2 M7 (Compact Codegen v2 Direct `BL` + Flagship `zlib`)**:
+    - Eliminated redundant call staging (`emit_call` fast path + direct `[SP, #off]` loads/stores), streamlined `Rvalue::Operand` moves (`STUR XZR`, `LDUR+STUR`, `LDP+STP`), and used `STUR` in `emit_prologue`, dropping `rattle-mac` below the 120 MiB `Branch26` threshold so all **643,029 calls use direct 4-byte `BL`**:
+      - `rattle-mac`: 137.2 MiB → 127.3 MiB → **103.4 MiB** (`__text` 135.5 → 125.7 → **102.0 MiB**, **`-24.6%` / `-33.8 MiB`**, `OOB BL=0, OOB B=0`).
+      - `bank`: 484 → 436 → **387 KiB** (`-20.0%`), `counter`: 290 → **258 KiB**, `mutex`: 403 → **355 KiB**, `verdict --target aarch64-macos`: **`1.28 s`** / 49 KiB / `exit 42`.
+    - Added scalar-SIMD `EachLane` casts (`Cast`/`TruncatingCast`/`BitCast`), shifts (`Shl`/`Shr`), `Min`/`Max`, and unsigned saturating `Add`/`Sub`.
+    - **Flagship `zlib` (`faster` variant, 19 crates) on Apple Silicon macOS (zero `codesign`)**: `round_trip` (`2.31 s`, 742 KiB, levels `0..=10` exit 0), `compress` (`1.24 s`, 645 KiB, `0.70 MiB/s`, 1 MiB → 636,915 B), `decompress` (`1.07 s`, 387 KiB, `0.69 MiB/s`), verified exact 1 MiB SHA-256 (`e5a43455616a6040`) and bidirectional Python `zlib` RFC 1950/1951 interop (baseline scalar-SIMD compression ratio tuning planned for a follow-up optimizing ARM64 pass).
 
 ### Reproducible Build Scripts
 

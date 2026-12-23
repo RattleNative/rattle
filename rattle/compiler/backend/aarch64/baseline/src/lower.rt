@@ -1334,12 +1334,20 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
 
         // Save hidden sret pointer (X8) if needed.
         if let Some(sret_off) = self.abi.sret_fp_offset {
-            emit_fp_rel_addr(&mut self.st.asm, X9, sret_off);
-            self.st.asm.emit(Inst::Str {
-                width: Width::W64,
-                rt: X8,
-                addr: MemAddr::UnsignedOffset { base: X9, offset: 0 },
-            });
+            if sret_off <= 256 {
+                self.st.asm.emit(Inst::Str {
+                    width: Width::W64,
+                    rt: X8,
+                    addr: MemAddr::Unscaled { base: FP, offset: -(sret_off as i16) },
+                });
+            } else {
+                emit_fp_rel_addr(&mut self.st.asm, X9, sret_off);
+                self.st.asm.emit(Inst::Str {
+                    width: Width::W64,
+                    rt: X8,
+                    addr: MemAddr::UnsignedOffset { base: X9, offset: 0 },
+                });
+            }
         }
 
         // Spill all incoming parameters into their stack home slots.
@@ -1352,21 +1360,28 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 i += 1;
                 continue;
             }
-            emit_fp_rel_addr(&mut self.st.asm, X9, slot.fp_offset);
             match p.reg {
                 Some(r) => {
                     let src = arg_reg(r);
                     match p.mode {
                         PassMode::Zero => {}
                         PassMode::Reg => {
-                            emit_store_scalar(&mut self.st.asm, src, X9, slot.size);
+                            if slot.fp_offset <= 256 && matches!(slot.size, 1 | 2 | 4 | 8) {
+                                let mem = MemAddr::Unscaled { base: FP, offset: -(slot.fp_offset as i16) };
+                                emit_store_scalar_addr(&mut self.st.asm, src, mem, slot.size);
+                            } else {
+                                emit_fp_rel_addr(&mut self.st.asm, X9, slot.fp_offset);
+                                emit_store_scalar(&mut self.st.asm, src, X9, slot.size);
+                            }
                         }
                         PassMode::Indirect => {
+                            emit_fp_rel_addr(&mut self.st.asm, X9, slot.fp_offset);
                             emit_copy_inline(&mut self.st.asm, X9, src, slot.size);
                         }
                     }
                 }
                 None => {
+                    emit_fp_rel_addr(&mut self.st.asm, X9, slot.fp_offset);
                     // Stack-passed overflow param sits at [x29, #p.stack_off].
                     emit_add_imm_u64(&mut self.st.asm, X10, FP, p.stack_off, X11);
                     self.st.asm.emit(Inst::Ldr {
@@ -1781,6 +1796,17 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                                 self.load_operand_scalar(X10, b)?;
                             }
                             match bop {
+                                BinaryOp::Add(Mode::Saturating) if !signed && elem_size < 8 => {
+                                    let max_v: u64 = (1u64 << (elem_size * 8)) - 1;
+                                    self.st.asm.emit(Inst::AddReg { width: Width::W64, rd: X11, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0 });
+                                    self.st.asm.mov_imm64(X12, max_v);
+                                    self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X11, rm: X12 });
+                                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X11, rn: X12, rm: X11, cond: Cond::Hi });
+                                }
+                                BinaryOp::Sub(Mode::Saturating) if !signed => {
+                                    self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd: X11, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0 });
+                                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X11, rn: X11, rm: XZR, cond: Cond::Cs });
+                                }
                                 BinaryOp::Add(_) => self.st.asm.emit(Inst::AddReg {
                                     width: Width::W64, rd: X11, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0,
                                 }),
@@ -1799,10 +1825,65 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                                 BinaryOp::BitXor => self.st.asm.emit(Inst::EorReg {
                                     width: Width::W64, rd: X11, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0,
                                 }),
+                                BinaryOp::Shl(mode) => {
+                                    let bit_w = (elem_size * 8) as u64;
+                                    if matches!(mode, Mode::Wrapping) {
+                                        self.st.asm.mov_imm64(X12, bit_w - 1);
+                                        self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X10, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0 });
+                                    }
+                                    self.st.asm.emit(Inst::LslReg { width: Width::W64, rd: X11, rn: X9, rm: X10 });
+                                }
+                                BinaryOp::Shr(mode) => {
+                                    let bit_w = (elem_size * 8) as u64;
+                                    if matches!(mode, Mode::Wrapping) {
+                                        self.st.asm.mov_imm64(X12, bit_w - 1);
+                                        self.st.asm.emit(Inst::AndReg { width: Width::W64, rd: X10, rn: X10, rm: X12, shift: Shift::Lsl, amount: 0 });
+                                    }
+                                    if signed {
+                                        self.st.asm.emit(Inst::AsrReg { width: Width::W64, rd: X11, rn: X9, rm: X10 });
+                                    } else {
+                                        self.st.asm.emit(Inst::LsrReg { width: Width::W64, rd: X11, rn: X9, rm: X10 });
+                                    }
+                                }
+                                BinaryOp::Min(_) => {
+                                    let cond = if signed { Cond::Lt } else { Cond::Cc };
+                                    self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X10 });
+                                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X11, rn: X9, rm: X10, cond });
+                                }
+                                BinaryOp::Max(_) => {
+                                    let cond = if signed { Cond::Gt } else { Cond::Hi };
+                                    self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X9, rm: X10 });
+                                    self.st.asm.emit(Inst::Csel { width: Width::W64, rd: X11, rn: X9, rm: X10, cond });
+                                }
                                 _ => return Err(format!("error: unsupported EachLane BinaryOp: {bop:?}")),
                             }
                             emit_add_imm_u64(&mut self.st.asm, X9, X13, i * elem_size, X12);
                             emit_store_scalar(&mut self.st.asm, X11, X9, elem_size);
+                            i += 1;
+                        }
+                        Ok(())
+                    }
+                    Rvalue::Cast(from_ty, to_ty, a)
+                    | Rvalue::TruncatingCast(from_ty, to_ty, a)
+                    | Rvalue::BitCast(from_ty, to_ty, a) => {
+                        let a_local = match a {
+                            Operand::Copy(l) => l,
+                            _ => return Err(String::from("error: EachLane cast expects local operand")),
+                        };
+                        let a_slot = self.local_slot(a_local)?;
+                        let src_ty = self.resolve_ty(from_ty)?;
+                        let dst_ty = self.resolve_ty(to_ty)?;
+                        let src_size = layout_of(self.st.types, src_ty)?.size();
+                        let dst_size = layout_of(self.st.types, dst_ty)?.size();
+                        let src_signed = is_signed_scalar(self.st.types, src_ty);
+                        emit_fp_rel_addr(&mut self.st.asm, X14, a_slot.fp_offset);
+                        emit_fp_rel_addr(&mut self.st.asm, X13, dst_slot.fp_offset);
+                        let mut i = 0u64;
+                        while i < count {
+                            emit_add_imm_u64(&mut self.st.asm, X9, X14, i * src_size, X12);
+                            emit_load_scalar(&mut self.st.asm, X9, X9, src_size, src_signed);
+                            emit_add_imm_u64(&mut self.st.asm, X10, X13, i * dst_size, X12);
+                            emit_store_scalar(&mut self.st.asm, X9, X10, dst_size);
                             i += 1;
                         }
                         Ok(())
@@ -2242,11 +2323,20 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
         //   [sp, #sret_off ..)          : indirect return value buffer (if >16B)
         let mut overflow_count = 0usize;
         let mut reg_count = 0usize;
+        let mut has_indirect = false;
         let mut i = 0;
         while i < param_abis.len() {
             match param_abis[i].mode {
                 PassMode::Zero => {}
-                PassMode::Reg | PassMode::Indirect => {
+                PassMode::Reg => {
+                    if param_abis[i].reg.is_some() {
+                        reg_count += 1;
+                    } else {
+                        overflow_count += 1;
+                    }
+                }
+                PassMode::Indirect => {
+                    has_indirect = true;
                     if param_abis[i].reg.is_some() {
                         reg_count += 1;
                     } else {
@@ -2257,113 +2347,162 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
             i += 1;
         }
 
-        let mut staging_off = (overflow_count as u64) * 8;
-        let reg_tmp_base = staging_off;
-        staging_off += (reg_count as u64) * 8;
-
-        let mut arg_buf_offs = Vec::new();
-        let mut ai = 0;
-        while ai < param_abis.len() {
-            if param_abis[ai].mode == PassMode::Indirect {
-                staging_off = align_up(staging_off, 16);
-                arg_buf_offs.push(Some(staging_off));
-                staging_off += align_up(param_abis[ai].size, 8);
+        // Fast path: no stack overflow args and no indirect aggregate copies -> load X0..X7 directly!
+        let (staging_size, sret_buf_off, target) = if overflow_count == 0 && !has_indirect {
+            let (s_size, sret_off) = if ret_mode == ReturnMode::Indirect {
+                (align_up(ret_lay.size(), 16), Some(0u64))
             } else {
-                arg_buf_offs.push(None);
+                (0u64, None)
+            };
+            emit_sub_sp(&mut self.st.asm, s_size);
+            // Resolve callee target into label or X15 FIRST (load_operand_scalar preserves X15 and X0..X7).
+            let tgt = self.resolve_function_ref(callee)?;
+            let mut j = 0;
+            while j < param_abis.len() {
+                let p = param_abis[j];
+                if p.mode == PassMode::Reg {
+                    if let Some(r) = p.reg {
+                        self.load_operand_scalar(arg_reg(r), arg_ops[j])?;
+                    }
+                }
+                j += 1;
             }
-            ai += 1;
-        }
-
-        let sret_buf_off = if ret_mode == ReturnMode::Indirect {
-            staging_off = align_up(staging_off, 16);
-            let off = staging_off;
-            staging_off += align_up(ret_lay.size(), 8);
-            Some(off)
+            if sret_off.is_some() {
+                self.st.asm.emit(Inst::MovSp { width: Width::W64, rd: X8, rn: SP });
+            }
+            (s_size, sret_off, tgt)
         } else {
-            None
+            let mut staging_off = (overflow_count as u64) * 8;
+            let reg_tmp_base = staging_off;
+            staging_off += (reg_count as u64) * 8;
+
+            let mut arg_buf_offs = Vec::new();
+            let mut ai = 0;
+            while ai < param_abis.len() {
+                if param_abis[ai].mode == PassMode::Indirect {
+                    staging_off = align_up(staging_off, 16);
+                    arg_buf_offs.push(Some(staging_off));
+                    staging_off += align_up(param_abis[ai].size, 8);
+                } else {
+                    arg_buf_offs.push(None);
+                }
+                ai += 1;
+            }
+
+            let sret_off = if ret_mode == ReturnMode::Indirect {
+                staging_off = align_up(staging_off, 16);
+                let off = staging_off;
+                staging_off += align_up(ret_lay.size(), 8);
+                Some(off)
+            } else {
+                None
+            };
+
+            let s_size = align_up(staging_off, 16);
+            emit_sub_sp(&mut self.st.asm, s_size);
+
+            // Evaluate all arguments into staging slots (using only X9..X15).
+            let mut ov_idx = 0u64;
+            let mut rg_idx = 0u64;
+            let mut j = 0;
+            while j < param_abis.len() {
+                let p = param_abis[j];
+                let op = arg_ops[j];
+                match p.mode {
+                    PassMode::Zero => {}
+                    PassMode::Reg => {
+                        self.load_operand_scalar(X9, op)?;
+                        let slot_off = if p.reg.is_some() {
+                            let o = reg_tmp_base + rg_idx * 8;
+                            rg_idx += 1;
+                            o
+                        } else {
+                            let o = ov_idx * 8;
+                            ov_idx += 1;
+                            o
+                        };
+                        if slot_off <= 32760 && (slot_off % 8) == 0 {
+                            self.st.asm.emit(Inst::Str {
+                                width: Width::W64,
+                                rt: X9,
+                                addr: MemAddr::UnsignedOffset { base: SP, offset: slot_off as u32 },
+                            });
+                        } else {
+                            emit_add_imm_u64(&mut self.st.asm, X10, SP, slot_off, X11);
+                            self.st.asm.emit(Inst::Str {
+                                width: Width::W64,
+                                rt: X9,
+                                addr: MemAddr::UnsignedOffset { base: X10, offset: 0 },
+                            });
+                        }
+                    }
+                    PassMode::Indirect => {
+                        let buf_off = arg_buf_offs[j].unwrap();
+                        emit_add_imm_u64(&mut self.st.asm, X9, SP, buf_off, X11);
+                        self.store_operand_to_addr(X9, op)?;
+                        let slot_off = if p.reg.is_some() {
+                            let o = reg_tmp_base + rg_idx * 8;
+                            rg_idx += 1;
+                            o
+                        } else {
+                            let o = ov_idx * 8;
+                            ov_idx += 1;
+                            o
+                        };
+                        if slot_off <= 32760 && (slot_off % 8) == 0 {
+                            self.st.asm.emit(Inst::Str {
+                                width: Width::W64,
+                                rt: X9,
+                                addr: MemAddr::UnsignedOffset { base: SP, offset: slot_off as u32 },
+                            });
+                        } else {
+                            emit_add_imm_u64(&mut self.st.asm, X10, SP, slot_off, X11);
+                            self.st.asm.emit(Inst::Str {
+                                width: Width::W64,
+                                rt: X9,
+                                addr: MemAddr::UnsignedOffset { base: X10, offset: 0 },
+                            });
+                        }
+                    }
+                }
+                j += 1;
+            }
+
+            // Resolve callee target into label or X15 (before loading X0..X7).
+            let tgt = self.resolve_function_ref(callee)?;
+
+            // Load register params X0..X7 from staging slots.
+            let mut load_rg_idx = 0u64;
+            let mut k = 0;
+            while k < param_abis.len() {
+                let p = param_abis[k];
+                if let Some(r) = p.reg {
+                    let slot_off = reg_tmp_base + load_rg_idx * 8;
+                    load_rg_idx += 1;
+                    if slot_off <= 32760 && (slot_off % 8) == 0 {
+                        self.st.asm.emit(Inst::Ldr {
+                            width: Width::W64,
+                            rt: arg_reg(r),
+                            addr: MemAddr::UnsignedOffset { base: SP, offset: slot_off as u32 },
+                        });
+                    } else {
+                        emit_add_imm_u64(&mut self.st.asm, X10, SP, slot_off, X11);
+                        self.st.asm.emit(Inst::Ldr {
+                            width: Width::W64,
+                            rt: arg_reg(r),
+                            addr: MemAddr::UnsignedOffset { base: X10, offset: 0 },
+                        });
+                    }
+                }
+                k += 1;
+            }
+
+            // Load hidden sret pointer into X8 if needed.
+            if let Some(off) = sret_off {
+                emit_add_imm_u64(&mut self.st.asm, X8, SP, off, X11);
+            }
+            (s_size, sret_off, tgt)
         };
-
-        let staging_size = align_up(staging_off, 16);
-        // NOTE: Do NOT allocate SP before evaluating operands? Actually all operand addresses are
-        // FP-relative (`x29 - off`), so adjusting SP first is 100% safe!
-        emit_sub_sp(&mut self.st.asm, staging_size);
-
-        // Evaluate all arguments into staging slots (using only X9..X15).
-        let mut ov_idx = 0u64;
-        let mut rg_idx = 0u64;
-        let mut j = 0;
-        while j < param_abis.len() {
-            let p = param_abis[j];
-            let op = arg_ops[j];
-            match p.mode {
-                PassMode::Zero => {}
-                PassMode::Reg => {
-                    self.load_operand_scalar(X9, op)?;
-                    let slot_off = if p.reg.is_some() {
-                        let o = reg_tmp_base + rg_idx * 8;
-                        rg_idx += 1;
-                        o
-                    } else {
-                        let o = ov_idx * 8;
-                        ov_idx += 1;
-                        o
-                    };
-                    emit_add_imm_u64(&mut self.st.asm, X10, SP, slot_off, X11);
-                    self.st.asm.emit(Inst::Str {
-                        width: Width::W64,
-                        rt: X9,
-                        addr: MemAddr::UnsignedOffset { base: X10, offset: 0 },
-                    });
-                }
-                PassMode::Indirect => {
-                    let buf_off = arg_buf_offs[j].unwrap();
-                    emit_add_imm_u64(&mut self.st.asm, X9, SP, buf_off, X11);
-                    self.store_operand_to_addr(X9, op)?;
-                    let slot_off = if p.reg.is_some() {
-                        let o = reg_tmp_base + rg_idx * 8;
-                        rg_idx += 1;
-                        o
-                    } else {
-                        let o = ov_idx * 8;
-                        ov_idx += 1;
-                        o
-                    };
-                    emit_add_imm_u64(&mut self.st.asm, X10, SP, slot_off, X11);
-                    self.st.asm.emit(Inst::Str {
-                        width: Width::W64,
-                        rt: X9,
-                        addr: MemAddr::UnsignedOffset { base: X10, offset: 0 },
-                    });
-                }
-            }
-            j += 1;
-        }
-
-        // Resolve callee target into label or X15 (before loading X0..X7).
-        let target = self.resolve_function_ref(callee)?;
-
-        // Load register params X0..X7 from staging slots.
-        let mut load_rg_idx = 0u64;
-        let mut k = 0;
-        while k < param_abis.len() {
-            let p = param_abis[k];
-            if let Some(r) = p.reg {
-                let slot_off = reg_tmp_base + load_rg_idx * 8;
-                load_rg_idx += 1;
-                emit_add_imm_u64(&mut self.st.asm, X10, SP, slot_off, X11);
-                self.st.asm.emit(Inst::Ldr {
-                    width: Width::W64,
-                    rt: arg_reg(r),
-                    addr: MemAddr::UnsignedOffset { base: X10, offset: 0 },
-                });
-            }
-            k += 1;
-        }
-
-        // Load hidden sret pointer into X8 if needed.
-        if let Some(off) = sret_buf_off {
-            emit_add_imm_u64(&mut self.st.asm, X8, SP, off, X11);
-        }
 
         // Emit call instruction.
         match target {
@@ -2408,6 +2547,17 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
             Rvalue::Operand(op) => {
                 if dst_slot.size == 0 {
                     return Ok(());
+                }
+                if matches!(dst_slot.size, 1 | 2 | 4 | 8) {
+                    if matches!(op, Operand::Constant(_, 0)) {
+                        return self.store_scalar_to_local(XZR, dst);
+                    }
+                    self.load_operand_scalar(X9, op)?;
+                    return self.store_scalar_to_local(X9, dst);
+                }
+                if dst_slot.size == 16 && matches!(op, Operand::Copy(_)) {
+                    self.load_operand_pair(X9, X10, op)?;
+                    return self.store_pair_to_local(X9, X10, dst);
                 }
                 emit_fp_rel_addr(&mut self.st.asm, X9, dst_slot.fp_offset);
                 self.store_operand_to_addr(X9, op)
