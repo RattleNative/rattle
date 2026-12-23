@@ -72,6 +72,9 @@ pub struct RuntimeImports {
     pub sched_yield: usize,
     pub ulock_wait: usize,
     pub ulock_wake: usize,
+    pub getdirentries64: usize,
+    pub nanosleep: usize,
+    pub getpid: usize,
 }
 
 /// Labels, GOT slots, and `__DATA` offsets for the ARM64 macOS runtime.
@@ -111,6 +114,9 @@ pub struct Runtime {
     pub lbl_sys_unlinkat: Label,
     pub lbl_sys_mkdirat: Label,
     pub lbl_sys_clock_gettime: Label,
+    pub lbl_sys_getdents64: Label,
+    pub lbl_sys_nanosleep: Label,
+    pub lbl_sys_getpid: Label,
 }
 
 /// Allocate runtime labels (called before emitting `_start` or user functions).
@@ -151,6 +157,9 @@ pub fn alloc_runtime(
         lbl_sys_unlinkat: asm.new_label(),
         lbl_sys_mkdirat: asm.new_label(),
         lbl_sys_clock_gettime: asm.new_label(),
+        lbl_sys_getdents64: asm.new_label(),
+        lbl_sys_nanosleep: asm.new_label(),
+        lbl_sys_getpid: asm.new_label(),
     }
 }
 
@@ -395,9 +404,9 @@ fn emit_copy_cstr_array(
 pub fn emit_entry(
     asm: &mut Assembler,
     rt: &Runtime,
-    init_statics_label: Label,
-    main_label: Label,
-) -> usize {
+    _init_statics_label: Label,
+    _main_label: Label,
+) -> (usize, usize, usize) {
     while asm.offset() % 16 != 0 {
         asm.emit(Inst::Nop);
     }
@@ -520,12 +529,15 @@ pub fn emit_entry(
     });
 
     // 4. Patch ASLR-relative static pointers, then enter Rattle main() and exit with its u8 status code.
-    asm.bl_label(init_statics_label);
-    asm.bl_label(main_label);
+    //    Use ±4 GiB ADRP+ADD+BLR long calls so binaries exceeding 128 MiB `__text` never wrap `BL`.
+    let init_reloc_idx = asm.load_text_addr(X16, 0);
+    asm.emit(Inst::Blr { rn: X16 });
+    let main_reloc_idx = asm.load_text_addr(X16, 0);
+    asm.emit(Inst::Blr { rn: X16 });
     asm.emit(Inst::Uxtb { rd: X0, rn: X0 });
     asm.call_import(X16, rt.imp.exit);
     asm.emit(Inst::Brk { imm16: 1 });
-    entry_off
+    (entry_off, init_reloc_idx, main_reloc_idx)
 }
 
 /// Emit all runtime helper routines (memory helpers, errno/stat translation,
@@ -1192,4 +1204,164 @@ fn emit_syscall_wrappers(asm: &mut Assembler, rt: &Runtime) {
     asm.bind(clk_einval);
     asm.emit(Inst::MovN { width: Width::W64, rd: X0, imm16: (LINUX_EINVAL - 1) as u16, hw: 0 });
     asm.ret();
+
+    // _getdents64(fd: x0, linux_buf: x1, count: x2) -> x0 (bytes written or -linux_errno)
+    // Calls Darwin `___getdirentries64(fd, tmp_buf, min(count, 4096), &basep)` and converts
+    // 64-bit Darwin `struct dirent` records into Linux `struct linux_dirent64` records.
+    while asm.offset() % 4 != 0 {
+        asm.emit(Inst::Nop);
+    }
+    asm.bind(rt.lbl_sys_getdents64);
+    let gd_err = asm.new_label();
+    let gd_zero = asm.new_label();
+    let gd_loop = asm.new_label();
+    let gd_done_loop = asm.new_label();
+    let gd_copy_name = asm.new_label();
+    let gd_copy_name_done = asm.new_label();
+    let gd_zero_pad = asm.new_label();
+    let gd_zero_pad_done = asm.new_label();
+    let gd_overflow = asm.new_label();
+    let gd_epilogue = asm.new_label();
+    let gd_size_ok = asm.new_label();
+
+    // Save FP/LR and callee-saved X19..X26 (80 bytes total = 5 pairs).
+    asm.emit(Inst::Stp { width: Width::W64, rt1: FP, rt2: LR, base: SP, offset: -16, mode: PairMode::PreIndex });
+    asm.emit(Inst::MovSp { width: Width::W64, rd: FP, rn: SP });
+    asm.emit(Inst::Stp { width: Width::W64, rt1: X19, rt2: X20, base: SP, offset: -16, mode: PairMode::PreIndex });
+    asm.emit(Inst::Stp { width: Width::W64, rt1: X21, rt2: X22, base: SP, offset: -16, mode: PairMode::PreIndex });
+    asm.emit(Inst::Stp { width: Width::W64, rt1: X23, rt2: X24, base: SP, offset: -16, mode: PairMode::PreIndex });
+    asm.emit(Inst::Stp { width: Width::W64, rt1: X25, rt2: X26, base: SP, offset: -16, mode: PairMode::PreIndex });
+
+    // Allocate 4112 bytes (16B aligned): [sp+0]=basep(8B), [sp+16..4112]=tmp_buf(4096B).
+    asm.emit(Inst::MovSp { width: Width::W64, rd: X9, rn: SP });
+    asm.mov_imm64(X10, 4112);
+    asm.emit(Inst::SubReg { width: Width::W64, rd: X9, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0 });
+    asm.emit(Inst::MovSp { width: Width::W64, rd: SP, rn: X9 });
+
+    asm.emit(Inst::MovReg { width: Width::W64, rd: X19, rm: X0 }); // fd
+    asm.emit(Inst::MovReg { width: Width::W64, rd: X20, rm: X1 }); // linux_buf
+    asm.emit(Inst::MovReg { width: Width::W64, rd: X21, rm: X2 }); // count
+
+    // Clamp bufsize to 4096.
+    asm.mov_imm64(X9, 4096);
+    asm.emit(Inst::CmpReg { width: Width::W64, rn: X2, rm: X9 });
+    asm.b_cond_label(Cond::Ls, gd_size_ok);
+    asm.emit(Inst::MovReg { width: Width::W64, rd: X2, rm: X9 });
+    asm.bind(gd_size_ok);
+
+    // basep = 0 at [SP, #0], tmp_buf = SP + 16.
+    asm.emit(Inst::Str { width: Width::W64, rt: XZR, addr: MemAddr::UnsignedOffset { base: SP, offset: 0 } });
+    asm.emit(Inst::AddImm { width: Width::W64, rd: X1, rn: SP, imm12: 16, shift12: false });
+    asm.emit(Inst::MovSp { width: Width::W64, rd: X3, rn: SP });
+    asm.call_import(X16, rt.imp.getdirentries64);
+
+    // Check return value: < 0 -> errno, == 0 -> EOF (0).
+    asm.emit(Inst::CmpImm { width: Width::W64, rn: X0, imm12: 0, shift12: false });
+    asm.b_cond_label(Cond::Lt, gd_err);
+    asm.cbz_label(Width::W64, X0, gd_zero);
+
+    // X22 = in_cur, X23 = in_end, X24 = out_cur, X25 = out_rem, X26 = last_seekoff.
+    asm.emit(Inst::AddImm { width: Width::W64, rd: X22, rn: SP, imm12: 16, shift12: false });
+    asm.emit(Inst::AddReg { width: Width::W64, rd: X23, rn: X22, rm: X0, shift: Shift::Lsl, amount: 0 });
+    asm.emit(Inst::MovReg { width: Width::W64, rd: X24, rm: X20 });
+    asm.emit(Inst::MovReg { width: Width::W64, rd: X25, rm: X21 });
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X26, imm16: 0, hw: 0 });
+
+    asm.bind(gd_loop);
+    asm.emit(Inst::CmpReg { width: Width::W64, rn: X22, rm: X23 });
+    asm.b_cond_label(Cond::Cs, gd_done_loop);
+
+    // d_reclen = *(u16*)(in_cur + 16)
+    asm.emit(Inst::Ldrh { rt: X9, addr: MemAddr::UnsignedOffset { base: X22, offset: 16 } });
+    asm.cbz_label(Width::W64, X9, gd_done_loop);
+    asm.emit(Inst::AddReg { width: Width::W64, rd: X10, rn: X22, rm: X9, shift: Shift::Lsl, amount: 0 });
+    asm.emit(Inst::CmpReg { width: Width::W64, rn: X10, rm: X23 });
+    asm.b_cond_label(Cond::Hi, gd_done_loop);
+
+    // d_namlen = *(u16*)(in_cur + 18)
+    asm.emit(Inst::Ldrh { rt: X10, addr: MemAddr::UnsignedOffset { base: X22, offset: 18 } });
+    // linux_reclen = align_up(19 + d_namlen + 1, 8) = (d_namlen + 27) & !7
+    asm.emit(Inst::AddImm { width: Width::W64, rd: X11, rn: X10, imm12: 27, shift12: false });
+    asm.mov_imm64(X12, !7u64);
+    asm.emit(Inst::AndReg { width: Width::W64, rd: X11, rn: X11, rm: X12, shift: Shift::Lsl, amount: 0 });
+
+    // Check if linux_reclen fits in out_rem.
+    asm.emit(Inst::CmpReg { width: Width::W64, rn: X11, rm: X25 });
+    asm.b_cond_label(Cond::Hi, gd_overflow);
+
+    // Write linux_dirent64 header:
+    //   +0  d_ino    (u64) <- darwin +0
+    //   +8  d_off    (u64) <- darwin +8 (d_seekoff)
+    //   +16 d_reclen (u16) <- X11
+    //   +18 d_type   (u8)  <- darwin +20
+    asm.emit(Inst::Ldr { width: Width::W64, rt: X12, addr: MemAddr::UnsignedOffset { base: X22, offset: 0 } });
+    asm.emit(Inst::Str { width: Width::W64, rt: X12, addr: MemAddr::UnsignedOffset { base: X24, offset: 0 } });
+    asm.emit(Inst::Ldr { width: Width::W64, rt: X26, addr: MemAddr::UnsignedOffset { base: X22, offset: 8 } });
+    asm.emit(Inst::Str { width: Width::W64, rt: X26, addr: MemAddr::UnsignedOffset { base: X24, offset: 8 } });
+    asm.emit(Inst::Strh { rt: X11, addr: MemAddr::UnsignedOffset { base: X24, offset: 16 } });
+    asm.emit(Inst::Ldrb { rt: X12, addr: MemAddr::UnsignedOffset { base: X22, offset: 20 } });
+    asm.emit(Inst::Strb { rt: X12, addr: MemAddr::UnsignedOffset { base: X24, offset: 18 } });
+
+    // Copy d_namlen bytes from in_cur+21 to out_cur+19.
+    asm.emit(Inst::AddImm { width: Width::W64, rd: X12, rn: X22, imm12: 21, shift12: false });
+    asm.emit(Inst::AddImm { width: Width::W64, rd: X13, rn: X24, imm12: 19, shift12: false });
+    asm.cbz_label(Width::W64, X10, gd_copy_name_done);
+    asm.bind(gd_copy_name);
+    asm.emit(Inst::Ldrb { rt: X0, addr: MemAddr::PostIndex { base: X12, offset: 1 } });
+    asm.emit(Inst::Strb { rt: X0, addr: MemAddr::PostIndex { base: X13, offset: 1 } });
+    asm.emit(Inst::SubsImm { width: Width::W64, rd: X10, rn: X10, imm12: 1, shift12: false });
+    asm.b_cond_label(Cond::Ne, gd_copy_name);
+    asm.bind(gd_copy_name_done);
+
+    // Zero remaining bytes from X13 up to out_cur + linux_reclen (includes NUL terminator).
+    asm.emit(Inst::AddReg { width: Width::W64, rd: X12, rn: X24, rm: X11, shift: Shift::Lsl, amount: 0 });
+    asm.bind(gd_zero_pad);
+    asm.emit(Inst::CmpReg { width: Width::W64, rn: X13, rm: X12 });
+    asm.b_cond_label(Cond::Cs, gd_zero_pad_done);
+    asm.emit(Inst::Strb { rt: XZR, addr: MemAddr::PostIndex { base: X13, offset: 1 } });
+    asm.b_label(gd_zero_pad);
+    asm.bind(gd_zero_pad_done);
+
+    // Advance cursors: out_cur += linux_reclen, out_rem -= linux_reclen, in_cur += d_reclen.
+    asm.emit(Inst::AddReg { width: Width::W64, rd: X24, rn: X24, rm: X11, shift: Shift::Lsl, amount: 0 });
+    asm.emit(Inst::SubReg { width: Width::W64, rd: X25, rn: X25, rm: X11, shift: Shift::Lsl, amount: 0 });
+    asm.emit(Inst::AddReg { width: Width::W64, rd: X22, rn: X22, rm: X9, shift: Shift::Lsl, amount: 0 });
+    asm.b_label(gd_loop);
+
+    asm.bind(gd_overflow);
+    // If at least one entry was emitted, seek fd back to last_seekoff so the next call resumes cleanly.
+    asm.emit(Inst::CmpReg { width: Width::W64, rn: X24, rm: X20 });
+    asm.b_cond_label(Cond::Eq, gd_done_loop);
+    asm.emit(Inst::MovReg { width: Width::W64, rd: X0, rm: X19 });
+    asm.emit(Inst::MovReg { width: Width::W64, rd: X1, rm: X26 });
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X2, imm16: 0, hw: 0 }); // SEEK_SET
+    asm.call_import(X16, rt.imp.lseek);
+
+    asm.bind(gd_done_loop);
+    asm.emit(Inst::SubReg { width: Width::W64, rd: X0, rn: X24, rm: X20, shift: Shift::Lsl, amount: 0 });
+    asm.b_label(gd_epilogue);
+
+    asm.bind(gd_err);
+    asm.bl_label(rt.lbl_darwin_errno);
+    asm.b_label(gd_epilogue);
+
+    asm.bind(gd_zero);
+    asm.emit(Inst::MovZ { width: Width::W64, rd: X0, imm16: 0, hw: 0 });
+
+    asm.bind(gd_epilogue);
+    asm.emit(Inst::MovSp { width: Width::W64, rd: X9, rn: SP });
+    asm.mov_imm64(X10, 4112);
+    asm.emit(Inst::AddReg { width: Width::W64, rd: X9, rn: X9, rm: X10, shift: Shift::Lsl, amount: 0 });
+    asm.emit(Inst::MovSp { width: Width::W64, rd: SP, rn: X9 });
+    asm.emit(Inst::Ldp { width: Width::W64, rt1: X25, rt2: X26, base: SP, offset: 16, mode: PairMode::PostIndex });
+    asm.emit(Inst::Ldp { width: Width::W64, rt1: X23, rt2: X24, base: SP, offset: 16, mode: PairMode::PostIndex });
+    asm.emit(Inst::Ldp { width: Width::W64, rt1: X21, rt2: X22, base: SP, offset: 16, mode: PairMode::PostIndex });
+    asm.emit(Inst::Ldp { width: Width::W64, rt1: X19, rt2: X20, base: SP, offset: 16, mode: PairMode::PostIndex });
+    asm.emit(Inst::Ldp { width: Width::W64, rt1: FP, rt2: LR, base: SP, offset: 16, mode: PairMode::PostIndex });
+    asm.ret();
+
+    // _nanosleep(req: x0, rem: x1) -> 0 or -linux_errno
+    emit_simple_syscall(asm, rt.lbl_sys_nanosleep, rt.imp.nanosleep, rt.lbl_darwin_errno);
+    // _getpid() -> pid
+    emit_simple_syscall(asm, rt.lbl_sys_getpid, rt.imp.getpid, rt.lbl_darwin_errno);
 }

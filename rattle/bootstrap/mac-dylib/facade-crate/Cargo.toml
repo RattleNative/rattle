@@ -1,0 +1,21 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+# Wrapper Cargo package exposing `compiler/antt-facade` (at `../facade/src/lib.rs`)
+# so all of its submodules (`check/`, `pieces/`, `replay/`) resolve cleanly.
+
+[package]
+name = "antt-facade-inner"
+edition = "2024"
+
+[lib]
+name = "antt_facade_inner"
+path = "../facade/src/lib.rs"
+
+[dependencies]
+antt-elab = { path = "../antt/crates/antt-elab" }
+antt-meter = { path = "../antt/crates/antt-meter" }
+antt-native = { path = "../antt/crates/antt-native" }
+antt-process-sys = { path = "../antt/crates/antt-process-sys" }
+antt-terms = { path = "../antt/crates/antt-terms" }
+antt-text = { path = "../antt/crates/antt-text" }

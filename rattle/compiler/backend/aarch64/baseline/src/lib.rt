@@ -16,17 +16,34 @@ use codegen::Unit;
 use file_header::Header;
 use limits::CompilationConfig;
 use mir_library::Foreign;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 
 /// Decode a single `.mir` file written by `rattle mir` (`Kind::Mir`).
 #[unconfined]
 pub fn read_mir_file(path: &str) -> Result<(CompilationConfig, Unit), String> {
+    let (limits, unit, _foreign) = read_mir_file_with_foreign(path)?;
+    Ok((limits, unit))
+}
+
+/// Decode a single `.mir` file along with its `Foreign` import names.
+#[unconfined]
+pub fn read_mir_file_with_foreign(path: &str) -> Result<(CompilationConfig, Unit, Foreign), String> {
     let bytes = fs::read(path).map_err(|_| format!("error: failed to read `{path}`"))?;
-    decode_mir_bytes(path, &bytes)
+    decode_mir_bytes_with_foreign(path, &bytes)
 }
 
 /// Decode raw `.mir` file bytes (`Header` + versions + `CompilationConfig` + `(Unit, Foreign)`).
 pub fn decode_mir_bytes(path: &str, bytes: &[u8]) -> Result<(CompilationConfig, Unit), String> {
+    let (limits, unit, _foreign) = decode_mir_bytes_with_foreign(path, bytes)?;
+    Ok((limits, unit))
+}
+
+/// Decode raw `.mir` file bytes returning `(CompilationConfig, Unit, Foreign)`.
+pub fn decode_mir_bytes_with_foreign(
+    path: &str,
+    bytes: &[u8],
+) -> Result<(CompilationConfig, Unit, Foreign), String> {
     let Some((header, rest)) = Header::split(bytes) else {
         return Err(format!("error: `{path}` is not a valid rattle MIR file (bad header)"));
     };
@@ -39,9 +56,9 @@ pub fn decode_mir_bytes(path: &str, bytes: &[u8]) -> Result<(CompilationConfig, 
     let Some((limits, rest)) = codegen::split_limits(rest) else {
         return Err(format!("error: `{path}` has invalid limits header"));
     };
-    let (unit, _foreign): (Unit, Foreign) = encoding::from_bytes(rest)
+    let (unit, foreign): (Unit, Foreign) = encoding::from_bytes(rest)
         .map_err(|_| format!("error: failed to decode MIR unit from `{path}`"))?;
-    Ok((limits, unit))
+    Ok((limits, unit, foreign))
 }
 
 /// Read one or more `.mir` files, compile `main_crate::main` and all reachable
@@ -52,17 +69,126 @@ pub fn compile_mir_files(
     output_path: &str,
     main_crate: &str,
 ) -> Result<(), String> {
+    compile_mir_files_with_dylibs(input_paths, output_path, main_crate, &[])
+}
+
+/// Same as `compile_mir_files`, attaching optional dynamic libraries (`--dylib PATH`)
+/// for foreign C ABI imports declared in the `.mir` files' `Foreign` tables.
+#[unconfined]
+pub fn compile_mir_files_with_dylibs(
+    input_paths: &[String],
+    output_path: &str,
+    main_crate: &str,
+    dylib_paths: &[String],
+) -> Result<(), String> {
+    compile_mir_files_with_dylibs_and_shims(input_paths, output_path, main_crate, dylib_paths, None)
+}
+
+/// Escape an adapter base path using the exact rule from `compiler/backend/abi/ffi/foreign/src/shims.rt`.
+fn escape_shim_path(path: &str) -> String {
+    let mut out = String::new();
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphanumeric() {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("_{b:02x}"));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Parse `rattle_shim_<escaped>_<hash16>` function names from an `antt.shims` file,
+/// returning a map from `<escaped>` to the full `rattle_shim_...` C symbol name.
+fn parse_shims_file(path: &str, text: &str) -> Result<HashMap<String, String>, String> {
+    let mut map = HashMap::new();
+    let prefix = "unsafe extern \"C\" fn ";
+    let shim_prefix = "rattle_shim_";
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix(prefix) else {
+            continue;
+        };
+        let Some(paren) = rest.find('(') else {
+            continue;
+        };
+        let sym = &rest[..paren];
+        let Some(after_shim) = sym.strip_prefix(shim_prefix) else {
+            continue;
+        };
+        if after_shim.len() <= 17 {
+            return Err(format!("error: malformed shim symbol `{sym}` in `{path}`"));
+        }
+        let split_at = after_shim.len() - 17;
+        if after_shim.as_bytes()[split_at] != b'_' {
+            return Err(format!("error: malformed shim symbol `{sym}` in `{path}`"));
+        }
+        let escaped = String::from(&after_shim[..split_at]);
+        map.insert(escaped, String::from(sym));
+    }
+    Ok(map)
+}
+
+/// Same as `compile_mir_files_with_dylibs`, optionally mapping `::adapter` foreign names
+/// to their exact `rattle_shim_<escaped>_<hash16>` C symbol names parsed from `--shims PATH`.
+#[unconfined]
+pub fn compile_mir_files_with_dylibs_and_shims(
+    input_paths: &[String],
+    output_path: &str,
+    main_crate: &str,
+    dylib_paths: &[String],
+    shims_path: Option<&str>,
+) -> Result<(), String> {
     if input_paths.is_empty() {
         return Err(String::from("error: no input .mir files specified"));
     }
 
+    let shim_map = match shims_path {
+        Some(path) => {
+            let text = fs::read_to_string(path)
+                .map_err(|_| format!("error: failed to read shims file `{path}`"))?;
+            Some(parse_shims_file(path, &text)?)
+        }
+        None => None,
+    };
+
     let mut units = Vec::new();
+    let mut seen_foreign = HashSet::new();
+    let mut foreign_pairs = Vec::new();
     let mut limits = CompilationConfig::default();
     let mut i = 0;
     while i < input_paths.len() {
-        let (file_limits, unit) = read_mir_file(&input_paths[i])?;
+        let (file_limits, unit, foreign) = read_mir_file_with_foreign(&input_paths[i])?;
         if i == 0 {
             limits = file_limits;
+        }
+        let names = foreign.names();
+        let mut ni = 0;
+        while ni < names.len() {
+            let mir_name = String::from(names[ni].as_str());
+            if !seen_foreign.contains(&mir_name) {
+                seen_foreign.insert(mir_name.clone());
+                let sym_name = match (&shim_map, mir_name.strip_suffix("::adapter")) {
+                    (Some(smap), Some(base_path)) => {
+                        let escaped = escape_shim_path(base_path);
+                        match smap.get(&escaped) {
+                            Some(full_sym) => full_sym.clone(),
+                            None => {
+                                return Err(format!(
+                                    "error: no matching shim in `--shims` for foreign adapter `{mir_name}` (key `{escaped}`)"
+                                ));
+                            }
+                        }
+                    }
+                    _ => mir_name.clone(),
+                };
+                foreign_pairs.push((mir_name, sym_name));
+            }
+            ni += 1;
         }
         units.push(unit);
         i += 1;
@@ -70,7 +196,14 @@ pub fn compile_mir_files(
 
     let main_id = ItemId::root(main_crate).child("main");
     let ident = output_ident(output_path);
-    let macho_bytes = lower::compile_units(&units, limits, main_id, ident.as_bytes())?;
+    let macho_bytes = lower::compile_units_with_foreign_symbols(
+        &units,
+        limits,
+        main_id,
+        ident.as_bytes(),
+        &foreign_pairs,
+        dylib_paths,
+    )?;
     fs::write(output_path, macho_bytes)
         .map_err(|_| format!("error: failed to write output `{output_path}`"))?;
     Ok(())

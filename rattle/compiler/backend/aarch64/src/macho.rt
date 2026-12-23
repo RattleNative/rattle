@@ -205,7 +205,8 @@ pub struct MachoBuilder {
     text: Vec<u8>,
     rodata: Vec<u8>,
     data: Vec<u8>,
-    imports: Vec<Vec<u8>>,
+    dylibs: Vec<Vec<u8>>,
+    imports: Vec<(u32, Vec<u8>)>,
     relocs: Vec<Relocation>,
     entry_offset: usize,
     identifier: Vec<u8>,
@@ -214,10 +215,13 @@ pub struct MachoBuilder {
 
 impl MachoBuilder {
     pub fn new(identifier: &[u8]) -> MachoBuilder {
+        let mut dylibs = Vec::new();
+        dylibs.push(b"/usr/lib/libSystem.B.dylib".to_vec());
         MachoBuilder {
             text: Vec::new(),
             rodata: Vec::new(),
             data: Vec::new(),
+            dylibs,
             imports: Vec::new(),
             relocs: Vec::new(),
             entry_offset: 0,
@@ -227,6 +231,20 @@ impl MachoBuilder {
                 0x4D, 0x36, 0x34, 0x00, 0x00, 0x00, 0x00, 0x01,
             ],
         }
+    }
+
+    /// Register an additional dynamic library dependency (e.g. `b"@loader_path/libantt_facade.dylib"`)
+    /// and return its 1-based Mach-O ordinal (`1` is reserved for `/usr/lib/libSystem.B.dylib`).
+    pub fn add_dylib(&mut self, path: &[u8]) -> u32 {
+        let mut i = 0;
+        while i < self.dylibs.len() {
+            if self.dylibs[i].as_slice() == path {
+                return (i + 1) as u32;
+            }
+            i += 1;
+        }
+        self.dylibs.push(path.to_vec());
+        self.dylibs.len() as u32
     }
 
     /// Set the machine code bytes for `__TEXT,__text` and their relocations.
@@ -282,8 +300,14 @@ impl MachoBuilder {
     /// Register an imported symbol name (e.g. `b"_write"`) from `/usr/lib/libSystem.B.dylib`
     /// and return its GOT index. Supports up to `PAGE_SIZE / 8` (2048) imports in `__DATA_CONST,__got`.
     pub fn add_import(&mut self, sym_name: &[u8]) -> usize {
+        self.add_import_from(1, sym_name)
+    }
+
+    /// Register an imported symbol name (e.g. `b"_rattle_shim_..."`) from the dylib at
+    /// 1-based `lib_ordinal` (returned by `add_dylib`) and return its GOT index.
+    pub fn add_import_from(&mut self, lib_ordinal: u32, sym_name: &[u8]) -> usize {
         let idx = self.imports.len();
-        self.imports.push(sym_name.to_vec());
+        self.imports.push((lib_ordinal, sym_name.to_vec()));
         idx
     }
 
@@ -342,9 +366,10 @@ impl MachoBuilder {
         let mut i = 0;
         while i < num_imports {
             let name_off = symbols.len() as u32;
-            let entry: u32 = 1u32 | (name_off << 9); // lib_ordinal = 1 (libSystem.B.dylib), weak = 0
+            let (lib_ordinal, ref sym) = self.imports[i];
+            // dyld_chained_import: bits 0..7 = lib_ordinal, bit 8 = weak_import (0), bits 9..31 = name_offset
+            let entry: u32 = (lib_ordinal & 0xFF) | (name_off << 9);
             push_u32_le(&mut out, entry);
-            let sym = &self.imports[i];
             let mut j = 0;
             while j < sym.len() {
                 symbols.push(sym[j]);
@@ -392,10 +417,14 @@ impl MachoBuilder {
         //   LC_CODE_SIGNATURE:      16
         let dylinker_path = b"/usr/lib/dyld";
         let dylinker_cmd_size = align_up(12 + dylinker_path.len() + 1, 8); // 32
-        let dylib_path = b"/usr/lib/libSystem.B.dylib";
-        let dylib_cmd_size = align_up(24 + dylib_path.len() + 1, 8); // 56
+        let mut total_dylib_cmds_size: usize = 0;
+        let mut di_sz = 0;
+        while di_sz < self.dylibs.len() {
+            total_dylib_cmds_size += align_up(24 + self.dylibs[di_sz].len() + 1, 8);
+            di_sz += 1;
+        }
 
-        let ncmds: u32 = 16;
+        let ncmds: u32 = 15 + (self.dylibs.len() as u32);
         let sizeofcmds: usize = 72
             + (72 + 160)
             + (72 + 80)
@@ -410,7 +439,7 @@ impl MachoBuilder {
             + 24
             + 16
             + 24
-            + dylib_cmd_size
+            + total_dylib_cmds_size
             + 16;
 
         let header_and_cmds = 32 + sizeofcmds;
@@ -698,16 +727,27 @@ impl MachoBuilder {
         push_u64_le(&mut out, (text_off + self.entry_offset) as u64);
         push_u64_le(&mut out, 32 * 1024 * 1024); // 32 MiB main-thread stack for baseline frames
 
-        // 15. LC_LOAD_DYLIB (/usr/lib/libSystem.B.dylib)
-        push_u32_le(&mut out, LC_LOAD_DYLIB);
-        push_u32_le(&mut out, dylib_cmd_size as u32);
-        push_u32_le(&mut out, 24); // name offset
-        push_u32_le(&mut out, 2); // timestamp
-        push_u32_le(&mut out, 0x0547_0000); // current_version (1351.0.0)
-        push_u32_le(&mut out, 0x0001_0000); // compatibility_version (1.0.0)
-        push_cstr_padded8(&mut out, dylib_path);
+        // 15.. LC_LOAD_DYLIB (ordinal 1 = libSystem.B.dylib, ordinal 2+ = extra dylibs)
+        let mut dli_idx = 0;
+        while dli_idx < self.dylibs.len() {
+            let dpath = self.dylibs[dli_idx].as_slice();
+            let dcmd_size = align_up(24 + dpath.len() + 1, 8);
+            let (cur_ver, compat_ver) = if dli_idx == 0 {
+                (0x0547_0000u32, 0x0001_0000u32) // libSystem.B.dylib (1351.0.0 / 1.0.0)
+            } else {
+                (0u32, 0u32)
+            };
+            push_u32_le(&mut out, LC_LOAD_DYLIB);
+            push_u32_le(&mut out, dcmd_size as u32);
+            push_u32_le(&mut out, 24); // name offset
+            push_u32_le(&mut out, 2); // timestamp
+            push_u32_le(&mut out, cur_ver);
+            push_u32_le(&mut out, compat_ver);
+            push_cstr_padded8(&mut out, dpath);
+            dli_idx += 1;
+        }
 
-        // 16. LC_CODE_SIGNATURE
+        // Last command: LC_CODE_SIGNATURE
         push_linkedit_data_cmd(&mut out, LC_CODE_SIGNATURE, sig_off as u32, sig_size as u32);
 
         // Emit __TEXT,__text and __TEXT,__const

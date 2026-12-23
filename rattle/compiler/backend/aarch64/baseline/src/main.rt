@@ -1,11 +1,11 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! Standalone CLI: `rattle-arm64 [--crate-name NAME] INPUT.mir... OUTPUT_MACH_O`.
+//! Standalone CLI: `rattle-arm64 [--crate-name NAME] [--dylib PATH]... [--shims PATH] INPUT.mir... OUTPUT_MACH_O`.
 
 #![targets("x86_64-linux")]
 
-use aarch64_baseline::compile_mir_files;
+use aarch64_baseline::compile_mir_files_with_dylibs_and_shims;
 use std::env;
 use std::io::Write;
 
@@ -25,6 +25,8 @@ fn main() -> u8 {
     let _prog = args.next();
 
     let mut crate_name = String::from("prog");
+    let mut dylibs = Vec::new();
+    let mut shims_path: Option<String> = None;
     let mut positional = Vec::new();
     while let Some(arg) = args.next() {
         if arg == "--crate-name" {
@@ -35,18 +37,40 @@ fn main() -> u8 {
                     return 2;
                 }
             }
+        } else if arg == "--dylib" {
+            match args.next() {
+                Some(path) => dylibs.push(path),
+                None => {
+                    print_err("error: `--dylib` requires a value");
+                    return 2;
+                }
+            }
+        } else if arg == "--shims" {
+            match args.next() {
+                Some(path) => shims_path = Some(path),
+                None => {
+                    print_err("error: `--shims` requires a value");
+                    return 2;
+                }
+            }
         } else {
             positional.push(arg);
         }
     }
 
     if positional.len() < 2 {
-        print_err("usage: rattle-arm64 [--crate-name NAME] INPUT.mir... OUTPUT_MACH_O");
+        print_err("usage: rattle-arm64 [--crate-name NAME] [--dylib PATH]... [--shims PATH] INPUT.mir... OUTPUT_MACH_O");
         return 2;
     }
 
     let output = positional.pop().unwrap();
-    match compile_mir_files(&positional, &output, &crate_name) {
+    match compile_mir_files_with_dylibs_and_shims(
+        &positional,
+        &output,
+        &crate_name,
+        &dylibs,
+        shims_path.as_deref(),
+    ) {
         Ok(()) => 0,
         Err(msg) => {
             print_err(&msg);

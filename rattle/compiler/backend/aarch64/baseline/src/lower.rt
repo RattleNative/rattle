@@ -116,6 +116,9 @@ struct StaticPtrFixup {
 struct ProgramState<'u, 't> {
     units: &'u [Unit],
     func_map: HashMap<u64, FuncRefLoc>,
+    foreign_names: HashMap<u64, String>,
+    foreign_imports: HashMap<u64, usize>,
+    foreign_dylib_ordinal: Option<u32>,
     static_map: HashMap<u64, StaticInfo>,
     tls_map: HashMap<u64, TlsInfo>,
     types: &'t mut Types<'u>,
@@ -132,6 +135,42 @@ struct ProgramState<'u, 't> {
 }
 
 impl<'u, 't> ProgramState<'u, 't> {
+    fn is_foreign(&self, id: ItemId) -> bool {
+        self.foreign_names.contains_key(&id.to_bits())
+    }
+
+    fn ensure_foreign_import(&mut self, id: ItemId) -> Result<usize, String> {
+        let bits = id.to_bits();
+        if let Some(idx) = self.foreign_imports.get(&bits) {
+            return Ok(*idx);
+        }
+        let Some(name) = self.foreign_names.get(&bits) else {
+            return Err(format!("error: missing foreign symbol name for ItemId {bits}"));
+        };
+        let Some(ordinal) = self.foreign_dylib_ordinal else {
+            return Err(format!(
+                "error: MIR calls foreign symbol `{name}` but no --dylib was provided"
+            ));
+        };
+        let mut sym = Vec::with_capacity(1 + name.len());
+        sym.push(b'_');
+        let bytes = name.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            sym.push(bytes[i]);
+            i += 1;
+        }
+        let idx = self.macho.add_import_from(ordinal, &sym);
+        self.foreign_imports.insert(bits, idx);
+        Ok(idx)
+    }
+
+    fn bl_long(&mut self, lbl: Label) {
+        let reloc_idx = self.asm.load_text_addr(X16, 0);
+        self.asm.emit(Inst::Blr { rn: X16 });
+        self.text_fixups.push(TextFixup { reloc_idx, label: lbl });
+    }
+
     fn enqueue_instance(&mut self, id: ItemId, args: &[Concrete]) -> Label {
         let key = InstanceKey::new(id, args);
         if let Some(lbl) = self.inst_labels.get(&key) {
@@ -1743,18 +1782,224 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
         match op {
             BulkOp::CopyBytes | BulkOp::CopyNonoverlapping => {
                 let lbl = self.st.rt.lbl_copy;
-                self.st.asm.bl_label(lbl);
+                self.st.bl_long(lbl);
             }
             BulkOp::FillBytes => {
                 let lbl = self.st.rt.lbl_fill;
-                self.st.asm.bl_label(lbl);
+                self.st.bl_long(lbl);
             }
             BulkOp::CompareBytes => {
                 let lbl = self.st.rt.lbl_compare;
-                self.st.asm.bl_label(lbl);
+                self.st.bl_long(lbl);
                 self.store_scalar_to_local(X0, dst)?;
             }
         }
+        Ok(())
+    }
+
+    fn emit_foreign_call(
+        &mut self,
+        dst: Local,
+        id: ItemId,
+        args: mir::List<'u, Operand>,
+    ) -> Result<(), String> {
+        let got_idx = self.st.ensure_foreign_import(id)?;
+
+        let mut arg_ops = Vec::new();
+        let mut arg_tys = Vec::new();
+        let mut it = args;
+        while let Some(a) = it.next() {
+            arg_tys.push(self.operand_ty(a)?);
+            arg_ops.push(a);
+        }
+        let dst_slot = self.local_slot(dst)?;
+
+        // Flatten arguments per Darwin AAPCS64 C ABI:
+        //   - size == 0 -> skipped
+        //   - size <= 8 -> 1 scalar piece (size, natural align)
+        //   - size <= 16 -> 2 8-byte pieces (e.g. Slice<T> / fat pointer), never split across X7/stack
+        //   - overflow pieces packed on stack with natural alignment (Darwin AAPCS64 rule!)
+        let mut pieces: Vec<(usize, u8, u64, u64, Option<usize>, u64)> = Vec::new();
+        // (arg_idx, word_idx, piece_size, piece_align, reg_opt, stack_off)
+        let mut next_reg = 0usize;
+        let mut next_stack = 0u64;
+        let mut reg_count = 0usize;
+
+        let mut i = 0;
+        while i < arg_tys.len() {
+            let lay = layout_of(self.st.types, arg_tys[i])?;
+            let sz = lay.size();
+            let raw_al = lay.align();
+            let al = if raw_al == 0 {
+                1
+            } else if raw_al > 8 {
+                8
+            } else {
+                raw_al
+            };
+            if sz == 0 {
+                // skipped
+            } else if sz <= 8 {
+                if next_reg < MAX_REG_ARGS {
+                    pieces.push((i, 0, sz, al, Some(next_reg), 0));
+                    next_reg += 1;
+                    reg_count += 1;
+                } else {
+                    let off = align_up(next_stack, al);
+                    next_stack = off + sz;
+                    pieces.push((i, 0, sz, al, None, off));
+                }
+            } else if sz <= 16 {
+                // In `rattle shims`, slices/fat pointers are expanded to TWO independent scalar
+                // C parameters (`ptr: *mut T, len: usize`), so the second word MAY spill to the
+                // stack when the first word occupies `X7` (e.g. `add_stored_interface`'s `a5`).
+                let hi_sz = sz - 8;
+                if next_reg < MAX_REG_ARGS {
+                    pieces.push((i, 0, 8, 8, Some(next_reg), 0));
+                    next_reg += 1;
+                    reg_count += 1;
+                } else {
+                    let off = align_up(next_stack, 8);
+                    next_stack = off + 8;
+                    pieces.push((i, 0, 8, 8, None, off));
+                }
+                if next_reg < MAX_REG_ARGS {
+                    pieces.push((i, 1, hi_sz, 8, Some(next_reg), 0));
+                    next_reg += 1;
+                    reg_count += 1;
+                } else {
+                    let off = align_up(next_stack, 8);
+                    next_stack = off + hi_sz;
+                    pieces.push((i, 1, hi_sz, 8, None, off));
+                }
+            } else {
+                return Err(format!(
+                    "error: unsupported >16B foreign C FFI argument (size={sz})"
+                ));
+            }
+            i += 1;
+        }
+
+        let reg_tmp_base = align_up(next_stack, 8);
+        let staging_size = align_up(reg_tmp_base + (reg_count as u64) * 8, 16);
+        emit_sub_sp(&mut self.st.asm, staging_size);
+
+        // Stage all argument pieces (evaluating FP-relative operands before clobbering X0..X7).
+        let mut rg_idx = 0u64;
+        let mut pi = 0;
+        while pi < pieces.len() {
+            let (arg_idx, word_idx, piece_sz, _piece_al, reg_opt, stack_off) = pieces[pi];
+            let op = arg_ops[arg_idx];
+            if word_idx == 0 {
+                // Check if next piece is word_idx == 1 of the same arg.
+                let has_hi = pi + 1 < pieces.len() && pieces[pi + 1].0 == arg_idx && pieces[pi + 1].1 == 1;
+                if has_hi {
+                    self.load_operand_pair(X9, X12, op)?;
+                    let lo_off = match reg_opt {
+                        Some(_) => {
+                            let o = reg_tmp_base + rg_idx * 8;
+                            rg_idx += 1;
+                            o
+                        }
+                        None => stack_off,
+                    };
+                    emit_add_imm_u64(&mut self.st.asm, X10, SP, lo_off, X11);
+                    self.st.asm.emit(Inst::Str {
+                        width: Width::W64,
+                        rt: X9,
+                        addr: MemAddr::UnsignedOffset { base: X10, offset: 0 },
+                    });
+
+                    let (_hi_ai, _hi_wi, hi_sz, _hi_al, hi_reg_opt, hi_stack_off) = pieces[pi + 1];
+                    let hi_off = match hi_reg_opt {
+                        Some(_) => {
+                            let o = reg_tmp_base + rg_idx * 8;
+                            rg_idx += 1;
+                            o
+                        }
+                        None => hi_stack_off,
+                    };
+                    emit_add_imm_u64(&mut self.st.asm, X10, SP, hi_off, X11);
+                    if hi_reg_opt.is_some() {
+                        self.st.asm.emit(Inst::Str {
+                            width: Width::W64,
+                            rt: X12,
+                            addr: MemAddr::UnsignedOffset { base: X10, offset: 0 },
+                        });
+                    } else {
+                        emit_store_scalar(&mut self.st.asm, X12, X10, hi_sz);
+                    }
+                    pi += 2;
+                    continue;
+                } else {
+                    self.load_operand_scalar(X9, op)?;
+                    let dst_off = match reg_opt {
+                        Some(_) => {
+                            let o = reg_tmp_base + rg_idx * 8;
+                            rg_idx += 1;
+                            o
+                        }
+                        None => stack_off,
+                    };
+                    emit_add_imm_u64(&mut self.st.asm, X10, SP, dst_off, X11);
+                    if reg_opt.is_some() {
+                        self.st.asm.emit(Inst::Str {
+                            width: Width::W64,
+                            rt: X9,
+                            addr: MemAddr::UnsignedOffset { base: X10, offset: 0 },
+                        });
+                    } else {
+                        emit_store_scalar(&mut self.st.asm, X9, X10, piece_sz);
+                    }
+                }
+            }
+            pi += 1;
+        }
+
+        // Load register arguments into X0..X7.
+        let mut load_rg_idx = 0u64;
+        let mut k = 0;
+        while k < pieces.len() {
+            if let Some(r) = pieces[k].4 {
+                let slot_off = reg_tmp_base + load_rg_idx * 8;
+                load_rg_idx += 1;
+                emit_add_imm_u64(&mut self.st.asm, X10, SP, slot_off, X11);
+                self.st.asm.emit(Inst::Ldr {
+                    width: Width::W64,
+                    rt: arg_reg(r),
+                    addr: MemAddr::UnsignedOffset { base: X10, offset: 0 },
+                });
+            }
+            k += 1;
+        }
+
+        // Call foreign symbol via GOT slot (X16 scratch; X28 TLS is callee-saved on AAPCS64).
+        self.st.asm.call_import(X16, got_idx);
+
+        // Store return value per Darwin AAPCS64 C ABI.
+        let ret_sz = dst_slot.size;
+        if ret_sz == 0 {
+            // nothing
+        } else if ret_sz <= 8 {
+            self.store_scalar_to_local(X0, dst)?;
+        } else if ret_sz <= 16 {
+            emit_fp_rel_addr(&mut self.st.asm, X9, dst_slot.fp_offset);
+            self.st.asm.emit(Inst::Str {
+                width: Width::W64,
+                rt: X0,
+                addr: MemAddr::UnsignedOffset { base: X9, offset: 0 },
+            });
+            if ret_sz > 8 {
+                emit_add_imm_u64(&mut self.st.asm, X10, X9, 8, X11);
+                emit_store_scalar(&mut self.st.asm, X1, X10, ret_sz - 8);
+            }
+        } else {
+            return Err(format!(
+                "error: unsupported >16B foreign C FFI return value (size={ret_sz})"
+            ));
+        }
+
+        emit_add_sp(&mut self.st.asm, staging_size);
         Ok(())
     }
 
@@ -1764,6 +2009,12 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
         callee: FunctionRef<'u>,
         args: mir::List<'u, Operand>,
     ) -> Result<(), String> {
+        if let FunctionRef::Function(id, _) = callee {
+            if self.st.is_foreign(id) {
+                return self.emit_foreign_call(dst, id, args);
+            }
+        }
+
         let mut arg_ops = Vec::new();
         let mut arg_tys = Vec::new();
         let mut it = args;
@@ -1909,7 +2160,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
 
         // Emit call instruction.
         match target {
-            CallTarget::Direct(lbl) => self.st.asm.bl_label(lbl),
+            CallTarget::Direct(lbl) => self.st.bl_long(lbl),
             CallTarget::IndirectLocal => self.st.asm.emit(Inst::Blr { rn: X15 }),
         }
 
@@ -3684,7 +3935,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                     self.st.asm.emit(Inst::MovReg { width: Width::W64, rd: X0, rm: X9 });
                     self.st.asm.mov_imm64(X2, count);
                     let lbl = self.st.rt.lbl_fill;
-                    self.st.asm.bl_label(lbl);
+                    self.st.bl_long(lbl);
                 } else {
                     // Loop count times copying elem_size bytes.
                     let mut i = 0u64;
@@ -3950,8 +4201,9 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
             }
             Intrinsic::SystemCall(sc) => {
                 let name = sc.name();
-                if name == b"statx" {
-                    // Return -ENOSYS (-38) so std::fs::extended falls back cleanly to fstat/newfstatat.
+                if name == b"statx" || name == b"sched_getaffinity" {
+                    // Return -ENOSYS (-38) so std::fs::extended falls back cleanly to fstat/newfstatat
+                    // and std::thread::available_parallelism returns Err (no affinity syscall on Darwin).
                     self.st.asm.emit(Inst::MovN { width: Width::W64, rd: X0, imm16: 37, hw: 0 });
                     self.store_scalar_to_local(X0, dst)
                 } else if name == b"exit" || name == b"exit_group" {
@@ -4009,6 +4261,12 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                         Some(self.st.rt.lbl_sys_mkdirat)
                     } else if name == b"clock_gettime" {
                         Some(self.st.rt.lbl_sys_clock_gettime)
+                    } else if name == b"getdents64" {
+                        Some(self.st.rt.lbl_sys_getdents64)
+                    } else if name == b"nanosleep" {
+                        Some(self.st.rt.lbl_sys_nanosleep)
+                    } else if name == b"getpid" {
+                        Some(self.st.rt.lbl_sys_getpid)
                     } else {
                         None
                     };
@@ -4016,7 +4274,55 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                         self.load_operand_scalar(X1, ops[0])?;
                         self.load_operand_scalar(X2, ops[1])?;
                         self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X0, imm16: 2, hw: 0 });
-                        self.st.asm.bl_label(self.st.rt.lbl_sys_write);
+                        let lbl = self.st.rt.lbl_sys_write;
+                        self.st.bl_long(lbl);
+                        return self.store_scalar_to_local(X0, dst);
+                    }
+                    if name == b"mkdir" {
+                        self.load_operand_scalar(X1, ops[0])?;
+                        self.load_operand_scalar(X2, ops[1])?;
+                        self.st.asm.emit(Inst::MovN { width: Width::W64, rd: X0, imm16: 1, hw: 0 }); // Darwin AT_FDCWD = -2
+                        let lbl = self.st.rt.lbl_sys_mkdirat;
+                        self.st.bl_long(lbl);
+                        return self.store_scalar_to_local(X0, dst);
+                    }
+                    if name == b"unlink" {
+                        self.load_operand_scalar(X1, ops[0])?;
+                        self.st.asm.emit(Inst::MovN { width: Width::W64, rd: X0, imm16: 1, hw: 0 }); // Darwin AT_FDCWD = -2
+                        self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X2, imm16: 0, hw: 0 });
+                        let lbl = self.st.rt.lbl_sys_unlinkat;
+                        self.st.bl_long(lbl);
+                        return self.store_scalar_to_local(X0, dst);
+                    }
+                    if name == b"rmdir" {
+                        self.load_operand_scalar(X1, ops[0])?;
+                        self.st.asm.emit(Inst::MovN { width: Width::W64, rd: X0, imm16: 1, hw: 0 }); // Darwin AT_FDCWD = -2
+                        self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X2, imm16: 0x200, hw: 0 }); // Linux AT_REMOVEDIR
+                        let lbl = self.st.rt.lbl_sys_unlinkat;
+                        self.st.bl_long(lbl);
+                        return self.store_scalar_to_local(X0, dst);
+                    }
+                    if name == b"rename" {
+                        self.load_operand_scalar(X1, ops[0])?;
+                        self.load_operand_scalar(X3, ops[1])?;
+                        self.st.asm.emit(Inst::MovN { width: Width::W64, rd: X0, imm16: 1, hw: 0 }); // Darwin AT_FDCWD = -2
+                        self.st.asm.emit(Inst::MovN { width: Width::W64, rd: X2, imm16: 1, hw: 0 }); // Darwin AT_FDCWD = -2
+                        self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X4, imm16: 0, hw: 0 });
+                        let lbl = self.st.rt.lbl_sys_renameat2;
+                        self.st.bl_long(lbl);
+                        return self.store_scalar_to_local(X0, dst);
+                    }
+                    if name == b"open" {
+                        self.load_operand_scalar(X1, ops[0])?;
+                        self.load_operand_scalar(X2, ops[1])?;
+                        if ops.len() > 2 {
+                            self.load_operand_scalar(X3, ops[2])?;
+                        } else {
+                            self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X3, imm16: 0, hw: 0 });
+                        }
+                        self.st.asm.emit(Inst::MovN { width: Width::W64, rd: X0, imm16: 1, hw: 0 }); // Darwin AT_FDCWD = -2
+                        let lbl = self.st.rt.lbl_sys_openat;
+                        self.st.bl_long(lbl);
                         return self.store_scalar_to_local(X0, dst);
                     }
                     let Some(lbl) = target_lbl else {
@@ -4030,7 +4336,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                         self.load_operand_scalar(arg_reg(i), ops[i])?;
                         i += 1;
                     }
-                    self.st.asm.bl_label(lbl);
+                    self.st.bl_long(lbl);
                     self.store_scalar_to_local(X0, dst)
                 }
             }
@@ -4191,7 +4497,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 self.load_operand_scalar(X1, ops[1])?;
                 self.load_operand_scalar(X2, ops[2])?;
                 let lbl = self.st.rt.lbl_spawn;
-                self.st.asm.bl_label(lbl);
+                self.st.bl_long(lbl);
                 self.store_scalar_to_local(X0, dst)
             }
             Intrinsic::Wait => {
@@ -4207,7 +4513,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                     self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: X3, imm16: 0, hw: 0 });
                 }
                 let lbl = self.st.rt.lbl_wait;
-                self.st.asm.bl_label(lbl);
+                self.st.bl_long(lbl);
                 self.store_scalar_to_local(X0, dst)
             }
             Intrinsic::Wake => {
@@ -4220,7 +4526,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                     self.st.asm.mov_imm64(X1, 0xFFFF_FFFF);
                 }
                 let lbl = self.st.rt.lbl_wake;
-                self.st.asm.bl_label(lbl);
+                self.st.bl_long(lbl);
                 self.store_scalar_to_local(X0, dst)
             }
             Intrinsic::Fence => {
@@ -4239,6 +4545,39 @@ pub fn compile_units(
     limits: CompilationConfig,
     main_id: ItemId,
     identifier: &[u8],
+) -> Result<Vec<u8>, String> {
+    compile_units_with_dylibs(units, limits, main_id, identifier, &[], &[])
+}
+
+/// Compile a slice of loaded MIR `Unit`s with entry function `main_id`, optional
+/// foreign symbol names from `Foreign::names()`, and optional dynamic library
+/// paths (`--dylib`) into a self-signed 64-bit ARM64 Mach-O executable.
+pub fn compile_units_with_dylibs(
+    units: &[Unit],
+    limits: CompilationConfig,
+    main_id: ItemId,
+    identifier: &[u8],
+    foreign_list: &[String],
+    dylib_paths: &[String],
+) -> Result<Vec<u8>, String> {
+    let mut pairs = Vec::with_capacity(foreign_list.len());
+    let mut i = 0;
+    while i < foreign_list.len() {
+        pairs.push((foreign_list[i].clone(), foreign_list[i].clone()));
+        i += 1;
+    }
+    compile_units_with_foreign_symbols(units, limits, main_id, identifier, &pairs, dylib_paths)
+}
+
+/// Same as `compile_units_with_dylibs`, taking `(mir_name, c_symbol_name)` pairs so
+/// `::adapter` foreign names map to their exact `rattle_shim_...` C ABI symbol names.
+pub fn compile_units_with_foreign_symbols(
+    units: &[Unit],
+    limits: CompilationConfig,
+    main_id: ItemId,
+    identifier: &[u8],
+    foreign_pairs: &[(String, String)],
+    dylib_paths: &[String],
 ) -> Result<Vec<u8>, String> {
     // 1. Populate ItemMap (types + impls) and index functions, statics, and thread-locals.
     let mut item_map = ItemMap::new(limits);
@@ -4326,6 +4665,9 @@ pub fn compile_units(
         // TODO(mbp): verify Mach-O symbol names `___ulock_wait` / `___ulock_wake` on macOS 26.6.2.
         ulock_wait: macho.add_import(b"___ulock_wait"),
         ulock_wake: macho.add_import(b"___ulock_wake"),
+        getdirentries64: macho.add_import(b"___getdirentries64"),
+        nanosleep: macho.add_import(b"_nanosleep"),
+        getpid: macho.add_import(b"_getpid"),
     };
     let tls_size_data_off = macho.add_data_zeroed(8, 8);
     let input_bounds_data_off = macho.add_data_zeroed(48, 8);
@@ -4333,10 +4675,32 @@ pub fn compile_units(
     let mut asm = Assembler::new();
     let rt = alloc_runtime(&mut asm, imp, tls_size_data_off, input_bounds_data_off);
 
+    let mut foreign_names = HashMap::new();
+    let mut fni = 0;
+    while fni < foreign_pairs.len() {
+        let (ref mir_name, ref sym_name) = foreign_pairs[fni];
+        let id = ItemId::root("extern").child(mir_name.as_str());
+        foreign_names.insert(id.to_bits(), sym_name.clone());
+        fni += 1;
+    }
+
+    let mut foreign_dylib_ordinal = None;
+    let mut dyp_i = 0;
+    while dyp_i < dylib_paths.len() {
+        let ord = macho.add_dylib(dylib_paths[dyp_i].as_bytes());
+        if foreign_dylib_ordinal.is_none() {
+            foreign_dylib_ordinal = Some(ord);
+        }
+        dyp_i += 1;
+    }
+
     let mut types = Types::new(&item_map);
     let mut st = ProgramState {
         units,
         func_map,
+        foreign_names,
+        foreign_imports: HashMap::new(),
+        foreign_dylib_ordinal,
         static_map,
         tls_map,
         types: &mut types,
@@ -4355,7 +4719,16 @@ pub fn compile_units(
     // 3. Enqueue `main` and emit `_start` + runtime helpers.
     let main_label = st.enqueue_instance(main_id, &[]);
     let init_statics_label = st.asm.new_label();
-    let entry_off = emit_entry(&mut st.asm, &st.rt, init_statics_label, main_label);
+    let (entry_off, init_reloc_idx, main_reloc_idx) =
+        emit_entry(&mut st.asm, &st.rt, init_statics_label, main_label);
+    st.text_fixups.push(TextFixup {
+        reloc_idx: init_reloc_idx,
+        label: init_statics_label,
+    });
+    st.text_fixups.push(TextFixup {
+        reloc_idx: main_reloc_idx,
+        label: main_label,
+    });
     emit_helpers(&mut st.asm, &st.rt);
 
     // 4. Demand-driven monomorphization & lowering loop.

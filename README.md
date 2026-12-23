@@ -12,18 +12,27 @@ Research preview. Not maintained and not accepting contributions.
 | Platform | Native Architecture | Key Components |
 |---|---|---|
 | **Windows x86-64** | PE32+ emission + Win64 ABI + native runtime + `antt_facade.dll` FFI | [`rattle/compiler/backend/link/src/pe.rt`](rattle/compiler/backend/link/src/pe.rt), [`rattle/compiler/backend/runtime/src/windows.rt`](rattle/compiler/backend/runtime/src/windows.rt), [`rattle/compiler/backend/abi/ffi/adapters/src/windows.rt`](rattle/compiler/backend/abi/ffi/adapters/src/windows.rt), [`rattle/bootstrap/win-dll/`](rattle/bootstrap/win-dll/) |
-| **macOS ARM64** | AArch64 encoder + 16 KiB Mach-O 64-bit + `LC_DYLD_CHAINED_FIXUPS` + embedded ad-hoc `LC_CODE_SIGNATURE` using pure-Rattle SHA-256 | [`rattle/compiler/backend/aarch64/src/`](rattle/compiler/backend/aarch64/src/), [`rattle/compiler/backend/aarch64/baseline/`](rattle/compiler/backend/aarch64/baseline/) |
+| **macOS ARM64** | AArch64 encoder + 16 KiB Mach-O 64-bit + multi-dylib `LC_DYLD_CHAINED_FIXUPS` + embedded ad-hoc `LC_CODE_SIGNATURE` (pure-Rattle SHA-256) + `libantt_facade.dylib` FFI | [`rattle/compiler/backend/aarch64/src/`](rattle/compiler/backend/aarch64/src/), [`rattle/compiler/backend/aarch64/baseline/`](rattle/compiler/backend/aarch64/baseline/), [`rattle/bootstrap/mac-dylib/`](rattle/bootstrap/mac-dylib/) |
 
 ### Verified Milestones
 
-- **Windows x86-64 (Phase 1 M1–M4)**:
+- **Windows x86-64 (Phase 1 M1–M5)**:
   - Ported AnTT to Windows and implemented PE32+ output and Win64 runtime support (`bootstrap.exe`).
   - Added `rattle.exe` + `antt_facade.dll` FFI integration and Win64 filesystem/process syscalls (`FILE_FLAG_BACKUP_SEMANTICS`, `sys_mkdir`, `sys_open`, `sys_stat`, `sys_rename`, `sys_unlink`, `sys_rmdir`).
   - Verified the full 42-library AnTT proof pipeline (`RattleLinuxHost` / `:linux_logic`) and multi-crate `interface` → `contracts` → `theorem` → `typing` → `verdict --mir` + `mir` / `interpret` (`returned 42`) natively on Windows 11 x64.
-- **macOS ARM64 (Phase 2 M1–M3)**:
-  - Implemented the native AArch64 instruction encoder, 16 KiB Mach-O emitter with `LC_DYLD_CHAINED_FIXUPS`, and embedded ad-hoc `LC_CODE_SIGNATURE` via pure-Rattle SHA-256 (no `codesign`).
-  - Built the native AArch64 baseline MIR compiler (`rattle-arm64`) and full Darwin ARM64 runtime (TLS, dyld args, static init fixups, detached pthreads, ulock wait/wake, stat/errno/openat translation, scalar SIMD fallback, 128-bit arithmetic and `Wide` intrinsics, FP ops), passing `std_full.rt` natively without `codesign`.
+  - Verified native `rattle.exe build --unproved --target x86_64-windows` across a 9-program practical suite on Windows 11 x64 (full `core` → `os` → `access` → `global` → `alloc` → `heap` → `std` → program builds in ~1.24–1.31 s each, zero missing Win64 syscalls, 9/9 passed):
+    - `tests/first_programs`: `bank` (132 KiB, 1303 ms build, 36 ms run), `rpn` (156 KiB, 1308 ms, 34 ms), `settings_parser` (140 KiB, 1304 ms, 37 ms), `fraction_arithmetic` (156 KiB, 1289 ms, 34 ms), and `word_frequency` (160 KiB, 1313 ms, 22 ms) — all exited 0 with exact `expected.txt` output match.
+    - `tests/programs` (pure Rattle with contracts & stdio/filesystem syscalls): `cat` (60 KiB, 1242 ms, exit 0, 24 B stdin→stdout match), `head` (96 KiB, 1256 ms, exit 0, 11 B first-line match), `cp` (96 KiB, 1253 ms, exit 1 on missing `in`, exit 0 on 28 B `in`→`out` match), and `save` (92 KiB, 1244 ms, exit 0, 24 B stdin→`out` match).
+- **macOS ARM64 (Phase 2 M1–M4)**:
+  - Implemented the native AArch64 instruction encoder, 16 KiB Mach-O emitter with multi-dylib `LC_DYLD_CHAINED_FIXUPS`, and embedded ad-hoc `LC_CODE_SIGNATURE` via pure-Rattle SHA-256 (no `codesign`).
+  - Built the native AArch64 baseline MIR compiler (`rattle-arm64`) and full Darwin ARM64 runtime (TLS, dyld args, static init fixups, detached pthreads, ulock wait/wake, stat/errno/openat/`getdirentries64`/`nanosleep`/`getpid` translation, scalar SIMD fallback, 128-bit arithmetic and `Wide` intrinsics, FP ops, `±4 GiB` `ADRP+ADD+BLR` long calls), passing `std_full.rt` natively without `codesign`.
   - Verified full Apple Silicon native end-to-end compilation (Phase 2 M3): self-hosted `rattle-arm64-mac` (56 crates, 2.7 MB) and 76-crate `bootstrap-arm64` (50 MB, `--threads 4`) compiled `core` → `os` → `access` → `global` → `alloc` → `heap` → `std` → `std_full.rt` natively on macOS ARM64 into a 533 KiB self-signed Mach-O that passed all checks (`heap: ok`, `threads: total=2000`, `arg=hello-arg`, `fs: ok`, exit 0) with zero `codesign` or external tools.
+  - Verified full native `rattle-mac` + `libantt_facade.dylib` AnTT proof pipeline (Phase 2 M4): built `libantt_facade.dylib` offline (44 MB, 141 `rattle_shim_*` exports) and `rattle-mac` (136 MB, 136 dylib imports, 34,479 SHA-256 code-signature pages, zero `Branch26` overflows) with Darwin AAPCS64 C FFI (including slice splitting across `X7`/`[SP+0]` and natural-aligned stack packing), passing `--help`, all 42 `:linux_logic` libraries (`5.32 s`), and multi-crate `interface` → `contracts` → `theorem` → `typing` → `verdict --mir` + `mir` / `interpret` (`returned 42`) natively on Apple Silicon macOS with zero `codesign`.
+
+### Reproducible Build Scripts
+
+- **Windows x86-64**: [`scripts/build-windows.sh`](scripts/build-windows.sh) rebuilds runtime/link/adapter objects, relinks `win-dev/bootstrap` first (required before relinking `rattle.exe`), links `win-dev/rattle.exe` with `--target x86_64-windows --win-dll antt_facade.dll`, and stages the `antt_facade.dll` Cargo build archive from [`rattle/bootstrap/win-dll/`](rattle/bootstrap/win-dll/).
+- **macOS ARM64**: [`scripts/build-macos-arm64.sh`](scripts/build-macos-arm64.sh) builds host `rattle-arm64` from [`rattle/compiler/backend/aarch64/`](rattle/compiler/backend/aarch64/), self-hosts `rattle-arm64-mac` (56 crates) and `bootstrap-arm64` (76 crates), links `rattle-mac` with `--dylib @loader_path/libantt_facade.dylib`, and stages the `libantt_facade.dylib` Cargo build archive from [`rattle/bootstrap/mac-dylib/`](rattle/bootstrap/mac-dylib/).
 
 ---
 
