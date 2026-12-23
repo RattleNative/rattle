@@ -5,7 +5,10 @@
 //! backed by `layout::Types` and `layout::Shape`.
 
 use layout::{Concrete, Environment, Layout, Shape, Types, View};
-use mir::{Body, Function, IntTy, Statement, Ty};
+use mir::{
+    Body, Function, FunctionRef, GenericArg, IntTy, Local, Mask, Operand, Place, Projection,
+    Rvalue, Statement, Ty, VectorOp,
+};
 
 /// Maximum number of scalar/pointer arguments passed in registers `x0..x7`.
 pub const MAX_REG_ARGS: usize = 8;
@@ -69,6 +72,16 @@ pub struct ParamAbi {
     pub stack_off: u64,
 }
 
+/// Where a function local lives during execution.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LocalHome {
+    Stack,
+    /// Callee-saved GPR `X19..=X26` (`idx` in `0..8`). Never `X28` (TLS).
+    Gpr(u8),
+    /// Callee-saved FPR `D8..=D15` (`idx` in `0..8`).
+    Fpr(u8),
+}
+
 /// Stack home slot for a local or `WithStorage` allocation, relative to `x29` (`fp`).
 #[derive(Clone, Copy)]
 pub struct LocalSlot {
@@ -77,6 +90,9 @@ pub struct LocalSlot {
     pub align: u64,
     /// Positive byte distance BELOW `x29` (address is `x29 - fp_offset`).
     pub fp_offset: u64,
+    pub home: LocalHome,
+    /// If `> 0`, local is a single-def, single-block temporary with this many static reads.
+    pub temp_uses: u32,
 }
 
 /// Complete frame and calling-convention layout for one concrete function instance.
@@ -91,6 +107,12 @@ pub struct FuncAbi {
     pub locals: Vec<LocalSlot>,
     /// Stack slots reserved for each `WithStorage` statement in pre-order traversal.
     pub storage_slots: Vec<LocalSlot>,
+    /// Number of saved callee-saved GPRs (`X19..`, always even: 0, 2, 4, 6, or 8).
+    pub saved_gprs: u8,
+    /// Number of saved callee-saved FPRs (`D8..`, always even: 0, 2, 4, 6, or 8).
+    pub saved_fprs: u8,
+    /// Bottom offset below `x29` for the contiguous callee-saved register save area.
+    pub save_area_fp_offset: u64,
     /// Saved `x8` (hidden sret pointer) home offset below `x29`, if `result_mode == ReturnMode::Indirect`.
     pub sret_fp_offset: Option<u64>,
     /// Scratch buffer offset below `x29` for temporary aggregate construction/returns/calls.
@@ -228,6 +250,8 @@ fn scan_storage(
                     size: lay.size(),
                     align: lay.align(),
                     fp_offset: fp_off,
+                    home: LocalHome::Stack,
+                    temp_uses: 0,
                 });
                 scan_storage(inner, env, types, cursor, slots)?;
             }
@@ -254,6 +278,310 @@ fn scan_storage(
     Ok(())
 }
 
+#[derive(Drop)]
+struct UseScan {
+    weights: Vec<u64>,
+    disqualified: Vec<bool>,
+    def_count: Vec<u32>,
+    def_body: Vec<u32>,
+    use_count: Vec<u32>,
+    temp_ok: Vec<bool>,
+    next_body_id: u32,
+}
+
+impl UseScan {
+    fn new(n_locals: usize, n_params: usize) -> UseScan {
+        let mut temp_ok = vec![true; n_locals];
+        let mut i = 0;
+        while i < n_params && i < n_locals {
+            temp_ok[i] = false;
+            i += 1;
+        }
+        UseScan {
+            weights: vec![0u64; n_locals],
+            disqualified: vec![false; n_locals],
+            def_count: vec![0u32; n_locals],
+            def_body: vec![0u32; n_locals],
+            use_count: vec![0u32; n_locals],
+            temp_ok,
+            next_body_id: 0,
+        }
+    }
+
+    fn record_def(&mut self, local: Local, body_id: u32, w: u64) {
+        let idx = local as usize;
+        if idx < self.weights.len() {
+            self.weights[idx] = self.weights[idx].saturating_add(w);
+            self.def_count[idx] = self.def_count[idx].saturating_add(1);
+            if self.def_count[idx] == 1 {
+                self.def_body[idx] = body_id;
+            } else {
+                self.temp_ok[idx] = false;
+            }
+        }
+    }
+
+    fn record_use(&mut self, local: Local, body_id: u32, w: u64) {
+        let idx = local as usize;
+        if idx < self.weights.len() {
+            self.weights[idx] = self.weights[idx].saturating_add(w);
+            self.use_count[idx] = self.use_count[idx].saturating_add(1);
+            if self.def_count[idx] != 1 || self.def_body[idx] != body_id {
+                self.temp_ok[idx] = false;
+            }
+        }
+    }
+
+    fn disqualify(&mut self, local: Local) {
+        let idx = local as usize;
+        if idx < self.disqualified.len() {
+            self.disqualified[idx] = true;
+            self.temp_ok[idx] = false;
+        }
+    }
+
+    fn use_op(&mut self, op: Operand, body_id: u32, w: u64) {
+        if let Operand::Copy(l) = op {
+            self.record_use(l, body_id, w);
+        }
+    }
+
+    fn disqualify_op(&mut self, op: Operand) {
+        if let Operand::Copy(l) = op {
+            self.disqualify(l);
+        }
+    }
+
+    fn use_generic_arg(&mut self, arg: GenericArg, body_id: u32, w: u64) {
+        match arg {
+            GenericArg::FromTable(op) | GenericArg::TablePart(op, _) => {
+                self.use_op(op, body_id, w);
+            }
+            GenericArg::Known(_) => {}
+        }
+    }
+
+    fn use_place(&mut self, place: &Place<'_>, body_id: u32, w: u64) {
+        self.use_op(place.pointer, body_id, w);
+        let mut pit = place.projections.clone();
+        while let Some(proj) = pit.next() {
+            match proj {
+                Projection::Element(op) | Projection::Further(op) => {
+                    self.use_op(op, body_id, w);
+                }
+                Projection::Field(_, _) | Projection::Unaligned => {}
+            }
+        }
+    }
+
+    fn use_fn_ref(&mut self, fref: &FunctionRef<'_>, body_id: u32, w: u64) {
+        match fref {
+            FunctionRef::Function(_, args) => {
+                let mut it = args.clone();
+                while let Some(g) = it.next() {
+                    self.use_generic_arg(g, body_id, w);
+                }
+            }
+            FunctionRef::Method(wit, _, _, args) => {
+                self.use_generic_arg(*wit, body_id, w);
+                let mut it = args.clone();
+                while let Some(g) = it.next() {
+                    self.use_generic_arg(g, body_id, w);
+                }
+            }
+            FunctionRef::Indirect(op) | FunctionRef::IndirectC(op) => {
+                self.use_op(*op, body_id, w);
+            }
+        }
+    }
+
+    fn use_mask(&mut self, mask: Mask, body_id: u32, w: u64) {
+        match mask {
+            Mask::TrueLanes(op)
+            | Mask::TopBits(op)
+            | Mask::SetBits(op)
+            | Mask::FirstLanes(op) => {
+                self.use_op(op, body_id, w);
+                self.disqualify_op(op);
+            }
+        }
+    }
+
+    fn use_rvalue(&mut self, rv: &Rvalue<'_>, body_id: u32, w: u64) {
+        match rv {
+            Rvalue::Operand(op)
+            | Rvalue::Unary(_, _, op)
+            | Rvalue::Cast(_, _, op)
+            | Rvalue::TruncatingCast(_, _, op)
+            | Rvalue::SaturatingCast(_, _, op)
+            | Rvalue::BitCast(_, _, op)
+            | Rvalue::RoundingCast(_, _, _, op)
+            | Rvalue::ChooseBits(_, op) => self.use_op(*op, body_id, w),
+            Rvalue::Binary(_, _, a, b) => {
+                self.use_op(*a, body_id, w);
+                self.use_op(*b, body_id, w);
+            }
+            Rvalue::MulAdd(_, _, a, b, c) => {
+                self.use_op(*a, body_id, w);
+                self.use_op(*b, body_id, w);
+                self.use_op(*c, body_id, w);
+            }
+            Rvalue::Construct(_, _, ops) | Rvalue::Intrinsic(_, ops) => {
+                let mut it = ops.clone();
+                while let Some(op) = it.next() {
+                    self.use_op(op, body_id, w);
+                }
+            }
+            Rvalue::Extract(op, _, _) | Rvalue::VariantOf(op) => {
+                self.use_op(*op, body_id, w);
+                self.disqualify_op(*op);
+            }
+            Rvalue::Load(place) | Rvalue::AddressOf(place) | Rvalue::VariantAt(place) => {
+                self.use_place(place, body_id, w);
+            }
+            Rvalue::SizeFrom(g) | Rvalue::AlignFrom(g) => self.use_generic_arg(*g, body_id, w),
+            Rvalue::IsSame(g1, g2) => {
+                self.use_generic_arg(*g1, body_id, w);
+                self.use_generic_arg(*g2, body_id, w);
+            }
+            Rvalue::FunctionPointer(fref) => self.use_fn_ref(fref, body_id, w),
+            Rvalue::SizeOf(_)
+            | Rvalue::AlignOf(_)
+            | Rvalue::ConstValue(_)
+            | Rvalue::CFunctionPointer(_)
+            | Rvalue::TablePointer(_)
+            | Rvalue::StaticPointer(_)
+            | Rvalue::ThreadLocalPointer(_) => {}
+        }
+    }
+
+    /// Loop-weighted reference & single-block temporary analyzer.
+    fn scan_body(&mut self, body: Body<'_>, loop_depth: u32) {
+        let my_body = self.next_body_id;
+        self.next_body_id += 1;
+        let shift = if loop_depth > 6 { 6 } else { loop_depth } * 3;
+        let w = 1u64 << shift;
+        let mut it = body;
+        while let Some(stmt) = it.next() {
+            match stmt {
+                Statement::Assign(dst, rv) => {
+                    // Reads strictly BEFORE def so `x = x + 1` marks `x` as non-temp.
+                    self.use_rvalue(&rv, my_body, w);
+                    self.record_def(dst, my_body, w);
+                }
+                Statement::Store(place, op) => {
+                    self.use_place(&place, my_body, w);
+                    self.use_op(op, my_body, w);
+                }
+                Statement::Vector(dst, vop) => {
+                    match vop {
+                        VectorOp::EachLane(rv) | VectorOp::AllOnesIf(rv) => {
+                            self.use_rvalue(&rv, my_body, w);
+                        }
+                        VectorOp::LaneIndices => {}
+                        VectorOp::Select(mask, a, b) => {
+                            self.use_mask(mask, my_body, w);
+                            self.use_op(a, my_body, w);
+                            self.use_op(b, my_body, w);
+                            self.disqualify_op(a);
+                            self.disqualify_op(b);
+                        }
+                        VectorOp::Fold(_, a, b)
+                        | VectorOp::GetLane(a, b)
+                        | VectorOp::Shuffle(a, b, _)
+                        | VectorOp::Swizzle(_, a, b)
+                        | VectorOp::Sha256Rounds(a, b) => {
+                            self.use_op(a, my_body, w);
+                            self.use_op(b, my_body, w);
+                            self.disqualify_op(a);
+                            self.disqualify_op(b);
+                        }
+                        VectorOp::SetLane(v, idx, val) | VectorOp::ShuffleBy(v, idx, val) => {
+                            self.use_op(v, my_body, w);
+                            self.use_op(idx, my_body, w);
+                            self.use_op(val, my_body, w);
+                            self.disqualify_op(v);
+                            self.disqualify_op(idx);
+                            self.disqualify_op(val);
+                        }
+                        VectorOp::ToBools(mask) => self.use_mask(mask, my_body, w),
+                        VectorOp::ToBitmask(a)
+                        | VectorOp::FromArray(a)
+                        | VectorOp::ToArray(a)
+                        | VectorOp::Reinterpret(a)
+                        | VectorOp::Sha256Schedule(a) => {
+                            self.use_op(a, my_body, w);
+                            self.disqualify_op(a);
+                        }
+                        VectorOp::MaskedLoad(mask, ptr, fb)
+                        | VectorOp::Gather(mask, ptr, fb)
+                        | VectorOp::MaskedStore(mask, ptr, fb)
+                        | VectorOp::Scatter(mask, ptr, fb) => {
+                            self.use_mask(mask, my_body, w);
+                            self.use_op(ptr, my_body, w);
+                            self.use_op(fb, my_body, w);
+                            self.disqualify_op(ptr);
+                            self.disqualify_op(fb);
+                        }
+                    }
+                    self.record_def(dst, my_body, w);
+                }
+                Statement::Bulk(dst, _, ops) => {
+                    let mut oit = ops;
+                    while let Some(op) = oit.next() {
+                        self.use_op(op, my_body, w);
+                    }
+                    self.record_def(dst, my_body, w);
+                }
+                Statement::Call(dst, fref, ops) => {
+                    self.use_fn_ref(&fref, my_body, w);
+                    let mut oit = ops;
+                    while let Some(op) = oit.next() {
+                        self.use_op(op, my_body, w);
+                    }
+                    self.record_def(dst, my_body, w);
+                }
+                Statement::ReadConstant(dst, g, _, _) => {
+                    self.use_generic_arg(g, my_body, w);
+                    self.record_def(dst, my_body, w);
+                }
+                Statement::WithStorage(local, _, inner) => {
+                    self.record_def(local, my_body, w);
+                    self.scan_body(inner, loop_depth);
+                }
+                Statement::WithWitness(op, _, _, _, inner) => {
+                    self.use_op(op, my_body, w);
+                    self.scan_body(inner, loop_depth);
+                }
+                Statement::Cond(test, t, f) => {
+                    self.use_op(test, my_body, w);
+                    self.scan_body(t, loop_depth);
+                    self.scan_body(f, loop_depth);
+                }
+                Statement::Switch(test, arms, otherwise) => {
+                    self.use_op(test, my_body, w);
+                    self.scan_body(otherwise, loop_depth);
+                    let mut ait = arms;
+                    while let Some(arm) = ait.next() {
+                        self.scan_body(arm.body, loop_depth);
+                    }
+                }
+                Statement::Block(inner) => {
+                    self.scan_body(inner, loop_depth);
+                }
+                Statement::Loop(inner) => {
+                    self.scan_body(inner, loop_depth + 1);
+                }
+                Statement::Return(op) => self.use_op(op, my_body, w),
+                Statement::Exit(_)
+                | Statement::Label(_)
+                | Statement::Abort(_)
+                | Statement::Unreachable => {}
+            }
+        }
+    }
+}
+
 /// Compute the full frame layout for one concrete function instantiation.
 pub fn compute_func_abi(
     func: &Function<'_>,
@@ -274,51 +602,175 @@ pub fn compute_func_abi(
 
     let (params, ret_lay, result_mode) = compute_sig_abi(types, &param_tys, result_ty)?;
 
-    let mut cursor = 0u64;
-
-    // Reserve hidden sret pointer slot first if needed.
-    let sret_fp_offset = match result_mode {
-        ReturnMode::Indirect => Some(alloc_slot(&mut cursor, 8, 8)),
-        _ => None,
-    };
-
-    // Reserve home slots for all parameters and local variables.
-    let mut locals = Vec::new();
+    // Collect metadata for all locals (parameters first, then variables).
+    let mut local_meta: Vec<(Concrete, u64, u64)> = Vec::new();
     let mut pi = 0;
     while pi < params.len() {
         let p = params[pi];
-        let a = if p.align < 8 && p.size <= 8 {
-            if p.align == 0 { 1 } else { p.align }
-        } else {
-            if p.align < 8 { 8 } else { p.align }
-        };
-        // Ensure at least 8 bytes for scalar homes if convenient? Natural size is fine; align to >= natural.
-        let slot_size = if p.size == 0 { 0 } else { p.size };
-        let fp_off = alloc_slot(&mut cursor, slot_size, a);
-        locals.push(LocalSlot {
-            ty: p.ty,
-            size: p.size,
-            align: p.align,
-            fp_offset: fp_off,
-        });
+        local_meta.push((p.ty, p.size, p.align));
         pi += 1;
     }
-
     let mut vit = func.variables.clone();
     while let Some(ty) = vit.next() {
         let cty = env
             .resolve(ty)
             .map_err(|_| String::from("error: unresolved local variable type"))?;
         let lay = layout_of(types, cty)?;
-        let a = if lay.align() == 0 { 1 } else { lay.align() };
-        let slot_size = if lay.size() == 0 { 0 } else { lay.size() };
-        let fp_off = alloc_slot(&mut cursor, slot_size, a);
+        local_meta.push((cty, lay.size(), lay.align()));
+    }
+
+    // Score locals for callee-saved GPR (X19..=X26) / FPR (D8..=D15) residency
+    // and identify single-def, single-block temporaries for caller-saved D16..=D31.
+    let n_locals = local_meta.len();
+    let mut scan = UseScan::new(n_locals, params.len());
+    let mut pw = 0;
+    while pw < params.len() {
+        if params[pw].mode == PassMode::Reg {
+            scan.weights[pw] = scan.weights[pw].saturating_add(1);
+        }
+        pw += 1;
+    }
+    scan.scan_body(func.body.clone(), 0);
+
+    let mut temp_uses = vec![0u32; n_locals];
+    let mut ti = 0;
+    while ti < n_locals {
+        if scan.temp_ok[ti]
+            && !scan.disqualified[ti]
+            && scan.def_count[ti] == 1
+            && scan.use_count[ti] > 0
+        {
+            temp_uses[ti] = scan.use_count[ti];
+        }
+        ti += 1;
+    }
+
+    let mut homes = vec![LocalHome::Stack; n_locals];
+    let mut gpr_picked = 0u8;
+    let mut fpr_picked = 0u8;
+
+    // Pick top 8 GPR candidates (X19..=X26; never X28 TLS).
+    // Require weight >= 4 (or >= 2 if non-temp) so tiny leaf functions avoid prologue overhead.
+    while gpr_picked < 8 {
+        let mut best_idx: Option<usize> = None;
+        let mut best_w = 0u64;
+        let mut idx = 0;
+        while idx < n_locals {
+            let min_w = if temp_uses[idx] == 0 { 2u64 } else { 4u64 };
+            if matches!(homes[idx], LocalHome::Stack)
+                && !scan.disqualified[idx]
+                && scan.weights[idx] >= min_w
+                && scan.weights[idx] > best_w
+            {
+                let (cty, sz, _) = local_meta[idx];
+                if matches!(sz, 1 | 2 | 4 | 8)
+                    && matches!(
+                        types.view(cty),
+                        View::Scalar(
+                            Ty::Bool
+                                | Ty::Usize
+                                | Ty::Isize
+                                | Ty::RawPointer
+                                | Ty::NonNull
+                                | Ty::Int(_)
+                        )
+                    )
+                {
+                    best_w = scan.weights[idx];
+                    best_idx = Some(idx);
+                }
+            }
+            idx += 1;
+        }
+        match best_idx {
+            Some(i) => {
+                homes[i] = LocalHome::Gpr(gpr_picked);
+                gpr_picked += 1;
+            }
+            None => break,
+        }
+    }
+
+    // Pick top 8 non-temp FPR candidates (D8..=D15); single-block float temps use D16..=D31 instead.
+    while fpr_picked < 8 {
+        let mut best_idx: Option<usize> = None;
+        let mut best_w = 3u64; // require weight >= 4
+        let mut idx = 0;
+        while idx < n_locals {
+            if matches!(homes[idx], LocalHome::Stack)
+                && !scan.disqualified[idx]
+                && temp_uses[idx] == 0
+                && scan.weights[idx] > best_w
+            {
+                let (cty, sz, _) = local_meta[idx];
+                if matches!(sz, 4 | 8)
+                    && matches!(types.view(cty), View::Scalar(Ty::Float(_) | Ty::MaybeNan(_)))
+                {
+                    best_w = scan.weights[idx];
+                    best_idx = Some(idx);
+                }
+            }
+            idx += 1;
+        }
+        match best_idx {
+            Some(i) => {
+                homes[i] = LocalHome::Fpr(fpr_picked);
+                fpr_picked += 1;
+            }
+            None => break,
+        }
+    }
+
+    let saved_gprs = (gpr_picked + 1) & !1u8;
+    let saved_fprs = (fpr_picked + 1) & !1u8;
+
+    let mut cursor = 0u64;
+
+    // Reserve callee-saved register save area FIRST (always <= 128 bytes below FP).
+    let n_pairs = ((saved_gprs + saved_fprs) / 2) as u64;
+    let save_area_fp_offset = if n_pairs > 0 {
+        alloc_slot(&mut cursor, n_pairs * 16, 16)
+    } else {
+        0
+    };
+
+    // Reserve hidden sret pointer slot next if needed.
+    let sret_fp_offset = match result_mode {
+        ReturnMode::Indirect => Some(alloc_slot(&mut cursor, 8, 8)),
+        _ => None,
+    };
+
+    // Reserve stack home slots ONLY for locals kept on the stack.
+    let mut locals = Vec::new();
+    let mut li = 0;
+    while li < n_locals {
+        let (cty, sz, al) = local_meta[li];
+        let home = homes[li];
+        let fp_off = match home {
+            LocalHome::Stack => {
+                let a = if li < params.len() {
+                    if al < 8 && sz <= 8 {
+                        if al == 0 { 1 } else { al }
+                    } else {
+                        if al < 8 { 8 } else { al }
+                    }
+                } else {
+                    if al == 0 { 1 } else { al }
+                };
+                let slot_size = if sz == 0 { 0 } else { sz };
+                alloc_slot(&mut cursor, slot_size, a)
+            }
+            LocalHome::Gpr(_) | LocalHome::Fpr(_) => 0,
+        };
         locals.push(LocalSlot {
             ty: cty,
-            size: lay.size(),
-            align: lay.align(),
+            size: sz,
+            align: al,
             fp_offset: fp_off,
+            home,
+            temp_uses: temp_uses[li],
         });
+        li += 1;
     }
 
     // Reserve dedicated frame slots for every WithStorage statement in pre-order.
@@ -339,6 +791,9 @@ pub fn compute_func_abi(
         result_mode,
         locals,
         storage_slots,
+        saved_gprs,
+        saved_fprs,
+        save_area_fp_offset,
         sret_fp_offset,
         scratch_fp_offset,
         frame_size,
