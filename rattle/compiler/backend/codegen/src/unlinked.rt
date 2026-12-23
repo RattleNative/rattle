@@ -3,7 +3,7 @@
 
 //! A proved build's code, for linking again with the hosted runtime.
 
-use crate::program::link_with_libc;
+use crate::program::{link_windows_with_fills, link_with_libc};
 use crate::{BuildError, fills};
 use base::ItemId;
 use limits::CompilationConfig;
@@ -30,6 +30,20 @@ impl Unlinked {
             entry: entry.clone(),
             copies: copies.to_vec(),
         }
+    }
+
+    /// Links it as a standalone Windows x86-64 PE32+ executable. No theorem covers PE32+ emission.
+    #[never_panics]
+    pub fn link_windows(
+        self,
+        limits: CompilationConfig,
+        config: RuntimeConfig,
+        pool: &Pool,
+    ) -> Result<Rope, BuildError> {
+        let objects = vec![Object::from_batches(self.batches, Vec::new())];
+        let (fills, _) = fills::of_statics(&objects, self.copies)?;
+        fills::check_short(&fills)?;
+        link_windows_with_fills(objects, self.entry, &fills, None, limits, config, pool)
     }
 
     /// Links it as a program that libc starts. No theorem covers this.

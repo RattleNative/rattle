@@ -6,7 +6,7 @@
 use crate::{config, proved};
 use backend::Program;
 use base::ItemId;
-use cli::arguments::Arguments;
+use cli::arguments::{Arguments, Target};
 use cli::{disk, messages, steps};
 use codegen::{Named, Unit};
 use mir_library::Bodies;
@@ -43,7 +43,16 @@ pub fn write_executable(
         runtime: arguments.runtime(),
     };
     let message = match proved::build(arguments, program, config::of(arguments), pool) {
-        Ok(built) => return disk::write_executable(arguments.output, &built.bytes),
+        Ok(built) => {
+            if arguments.target == Target::X86_64Windows {
+                let bytes = built
+                    .unlinked
+                    .link_windows(arguments.limits, arguments.runtime(), pool)
+                    .map_err(|error| steps::link_error(arguments, &error))?;
+                return disk::write_executable(arguments.output, &bytes);
+            }
+            return disk::write_executable(arguments.output, &built.bytes);
+        }
         Err(message) => message,
     };
 
@@ -96,7 +105,7 @@ pub fn write_aarch64_macos(
 }
 
 #[never_panics]
-fn output_ident(path: &str) -> String {
+pub(crate) fn output_ident(path: &str) -> String {
     let bytes = path.as_bytes();
     let mut start = 0;
     let mut i = 0;

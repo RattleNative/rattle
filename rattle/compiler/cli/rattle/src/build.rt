@@ -17,7 +17,7 @@ mod schedule;
 mod sources;
 mod specialized;
 mod stamp;
-mod whole;
+pub(crate) mod whole;
 
 use crate::{bodies, config};
 use backend::Generator;

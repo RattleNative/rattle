@@ -133,6 +133,7 @@ struct ProgramState<'u, 't> {
     text_fixups: Vec<TextFixup>,
     static_ptr_fixups: Vec<StaticPtrFixup>,
     vtable_offsets: HashMap<Concrete, usize>,
+    use_direct_bl: bool,
 }
 
 impl<'u, 't> ProgramState<'u, 't> {
@@ -167,9 +168,13 @@ impl<'u, 't> ProgramState<'u, 't> {
     }
 
     fn bl_long(&mut self, lbl: Label) {
-        let reloc_idx = self.asm.load_text_addr(X16, 0);
-        self.asm.emit(Inst::Blr { rn: X16 });
-        self.text_fixups.push(TextFixup { reloc_idx, label: lbl });
+        if self.use_direct_bl {
+            self.asm.bl_label(lbl);
+        } else {
+            let reloc_idx = self.asm.load_text_addr(X16, 0);
+            self.asm.emit(Inst::Blr { rn: X16 });
+            self.text_fixups.push(TextFixup { reloc_idx, label: lbl });
+        }
     }
 
     fn ensure_vtable(&mut self, handle: Concrete) -> Result<usize, String> {
@@ -687,6 +692,44 @@ fn emit_add_sp(asm: &mut Assembler, size: u64) {
     }
 }
 
+/// Load a 1/2/4/8-byte scalar directly from an arbitrary `MemAddr` (e.g. `LDUR [fp, #-off]`).
+fn emit_load_scalar_addr(asm: &mut Assembler, rd: Reg, mem: MemAddr, size: u64, signed: bool) {
+    match size {
+        1 => {
+            if signed {
+                asm.emit(Inst::Ldrsb { width: Width::W64, rt: rd, addr: mem });
+            } else {
+                asm.emit(Inst::Ldrb { rt: rd, addr: mem });
+            }
+        }
+        2 => {
+            if signed {
+                asm.emit(Inst::Ldrsh { width: Width::W64, rt: rd, addr: mem });
+            } else {
+                asm.emit(Inst::Ldrh { rt: rd, addr: mem });
+            }
+        }
+        4 => {
+            if signed {
+                asm.emit(Inst::Ldrsw { rt: rd, addr: mem });
+            } else {
+                asm.emit(Inst::Ldr { width: Width::W32, rt: rd, addr: mem });
+            }
+        }
+        _ => asm.emit(Inst::Ldr { width: Width::W64, rt: rd, addr: mem }),
+    }
+}
+
+/// Store a 1/2/4/8-byte scalar directly to an arbitrary `MemAddr` (e.g. `STUR [fp, #-off]`).
+fn emit_store_scalar_addr(asm: &mut Assembler, rs: Reg, mem: MemAddr, size: u64) {
+    match size {
+        1 => asm.emit(Inst::Strb { rt: rs, addr: mem }),
+        2 => asm.emit(Inst::Strh { rt: rs, addr: mem }),
+        4 => asm.emit(Inst::Str { width: Width::W32, rt: rs, addr: mem }),
+        _ => asm.emit(Inst::Str { width: Width::W64, rt: rs, addr: mem }),
+    }
+}
+
 /// Load `size` bytes (`0..=8`) from `[addr]` into `rd` without reading past `size`.
 fn emit_load_scalar(asm: &mut Assembler, rd: Reg, addr: Reg, size: u64, signed: bool) {
     let mem = MemAddr::UnsignedOffset { base: addr, offset: 0 };
@@ -962,9 +1005,14 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
             Operand::Copy(local) => {
                 let slot = self.local_slot(local)?;
                 let signed = is_signed_scalar(self.st.types, slot.ty);
-                let addr_reg = X16;
-                emit_fp_rel_addr(&mut self.st.asm, addr_reg, slot.fp_offset);
-                emit_load_scalar(&mut self.st.asm, rd, addr_reg, slot.size, signed);
+                if slot.fp_offset <= 256 && matches!(slot.size, 1 | 2 | 4 | 8) {
+                    let mem = MemAddr::Unscaled { base: FP, offset: -(slot.fp_offset as i16) };
+                    emit_load_scalar_addr(&mut self.st.asm, rd, mem, slot.size, signed);
+                } else {
+                    let addr_reg = X16;
+                    emit_fp_rel_addr(&mut self.st.asm, addr_reg, slot.fp_offset);
+                    emit_load_scalar(&mut self.st.asm, rd, addr_reg, slot.size, signed);
+                }
                 Ok(slot.ty)
             }
             Operand::Constant(ty, bits) => {
@@ -1057,24 +1105,35 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
             Operand::Copy(local) => {
                 let slot = self.local_slot(local)?;
                 let signed = is_signed_scalar(self.st.types, slot.ty);
-                emit_fp_rel_addr(&mut self.st.asm, X16, slot.fp_offset);
-                if slot.size >= 16 {
-                    self.st.asm.emit(Inst::Ldr {
+                if slot.size >= 16 && slot.fp_offset <= 512 && (slot.fp_offset % 8) == 0 && lo != hi {
+                    self.st.asm.emit(Inst::Ldp {
                         width: Width::W64,
-                        rt: lo,
-                        addr: MemAddr::UnsignedOffset { base: X16, offset: 0 },
-                    });
-                    self.st.asm.emit(Inst::Ldr {
-                        width: Width::W64,
-                        rt: hi,
-                        addr: MemAddr::UnsignedOffset { base: X16, offset: 8 },
+                        rt1: lo,
+                        rt2: hi,
+                        base: FP,
+                        offset: -(slot.fp_offset as i16),
+                        mode: PairMode::SignedOffset,
                     });
                 } else {
-                    emit_load_scalar(&mut self.st.asm, lo, X16, slot.size, signed);
-                    if signed {
-                        self.st.asm.emit(Inst::AsrImm { width: Width::W64, rd: hi, rn: lo, shift: 63 });
+                    emit_fp_rel_addr(&mut self.st.asm, X16, slot.fp_offset);
+                    if slot.size >= 16 {
+                        self.st.asm.emit(Inst::Ldr {
+                            width: Width::W64,
+                            rt: lo,
+                            addr: MemAddr::UnsignedOffset { base: X16, offset: 0 },
+                        });
+                        self.st.asm.emit(Inst::Ldr {
+                            width: Width::W64,
+                            rt: hi,
+                            addr: MemAddr::UnsignedOffset { base: X16, offset: 8 },
+                        });
                     } else {
-                        self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: hi, imm16: 0, hw: 0 });
+                        emit_load_scalar(&mut self.st.asm, lo, X16, slot.size, signed);
+                        if signed {
+                            self.st.asm.emit(Inst::AsrImm { width: Width::W64, rd: hi, rn: lo, shift: 63 });
+                        } else {
+                            self.st.asm.emit(Inst::MovZ { width: Width::W64, rd: hi, imm16: 0, hw: 0 });
+                        }
                     }
                 }
                 Ok(slot.ty)
@@ -1106,6 +1165,17 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
         if slot.size == 0 {
             return Ok(());
         }
+        if slot.size >= 16 && slot.fp_offset <= 512 && (slot.fp_offset % 8) == 0 {
+            self.st.asm.emit(Inst::Stp {
+                width: Width::W64,
+                rt1: lo,
+                rt2: hi,
+                base: FP,
+                offset: -(slot.fp_offset as i16),
+                mode: PairMode::SignedOffset,
+            });
+            return Ok(());
+        }
         emit_fp_rel_addr(&mut self.st.asm, X16, slot.fp_offset);
         if slot.size >= 16 {
             self.st.asm.emit(Inst::Str {
@@ -1127,6 +1197,11 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
     fn store_scalar_to_local(&mut self, rs: Reg, local: Local) -> Result<(), String> {
         let slot = self.local_slot(local)?;
         if slot.size == 0 {
+            return Ok(());
+        }
+        if slot.fp_offset <= 256 && matches!(slot.size, 1 | 2 | 4 | 8) {
+            let mem = MemAddr::Unscaled { base: FP, offset: -(slot.fp_offset as i16) };
+            emit_store_scalar_addr(&mut self.st.asm, rs, mem, slot.size);
             return Ok(());
         }
         let addr_reg = if rs == X11 { X10 } else { X11 };
@@ -4763,6 +4838,22 @@ pub fn compile_units_with_foreign_symbols(
     foreign_pairs: &[(String, String)],
     dylib_paths: &[String],
 ) -> Result<Vec<u8>, String> {
+    match compile_units_inner(units, limits, main_id, identifier, foreign_pairs, dylib_paths, true)? {
+        Some(bytes) => Ok(bytes),
+        None => compile_units_inner(units, limits, main_id, identifier, foreign_pairs, dylib_paths, false)?
+            .ok_or_else(|| String::from("error: Mach-O __text exceeded maximum range")),
+    }
+}
+
+fn compile_units_inner(
+    units: &[Unit],
+    limits: CompilationConfig,
+    main_id: ItemId,
+    identifier: &[u8],
+    foreign_pairs: &[(String, String)],
+    dylib_paths: &[String],
+    use_direct_bl: bool,
+) -> Result<Option<Vec<u8>>, String> {
     // 1. Populate ItemMap (types + impls) and index functions, statics, and thread-locals.
     let mut item_map = ItemMap::new(limits);
     let mut func_map = HashMap::new();
@@ -4900,6 +4991,7 @@ pub fn compile_units_with_foreign_symbols(
         text_fixups: Vec::new(),
         static_ptr_fixups: Vec::new(),
         vtable_offsets: HashMap::new(),
+        use_direct_bl,
     };
 
     // 3. Enqueue `main` and emit `_start` + runtime helpers.
@@ -5004,6 +5096,11 @@ pub fn compile_units_with_foreign_symbols(
         .finish()
         .map_err(|lid| format!("error: unbound assembler label {lid}"))?;
 
+    // If direct 26-bit `BL` mode exceeded safe ±128 MiB range, signal caller to retry with ADRP+ADD+BLR.
+    if use_direct_bl && code.len() >= 120 * 1024 * 1024 {
+        return Ok(None);
+    }
+
     let mut li = 0;
     while li < label_offsets.len() {
         let (reloc_idx, off) = label_offsets[li];
@@ -5018,6 +5115,7 @@ pub fn compile_units_with_foreign_symbols(
     st.macho.set_text(code, relocs, entry_off);
     st.macho
         .emit()
+        .map(Some)
         .map_err(|_| String::from("error: Mach-O emission failed"))
 }
 

@@ -16,14 +16,15 @@ Research preview. Not maintained and not accepting contributions.
 
 ### Verified Milestones
 
-- **Windows x86-64 (Phase 1 M1–M5)**:
+- **Windows x86-64 (Phase 1 M1–M6)**:
   - Ported AnTT to Windows and implemented PE32+ output and Win64 runtime support (`bootstrap.exe`).
   - Added `rattle.exe` + `antt_facade.dll` FFI integration and Win64 filesystem/process syscalls (`FILE_FLAG_BACKUP_SEMANTICS`, `sys_mkdir`, `sys_open`, `sys_stat`, `sys_rename`, `sys_unlink`, `sys_rmdir`).
   - Verified the full 42-library AnTT proof pipeline (`RattleLinuxHost` / `:linux_logic`) and multi-crate `interface` → `contracts` → `theorem` → `typing` → `verdict --mir` + `mir` / `interpret` (`returned 42`) natively on Windows 11 x64.
   - Verified native `rattle.exe build --unproved --target x86_64-windows` across a 9-program practical suite on Windows 11 x64 (full `core` → `os` → `access` → `global` → `alloc` → `heap` → `std` → program builds in ~1.24–1.31 s each, zero missing Win64 syscalls, 9/9 passed):
     - `tests/first_programs`: `bank` (132 KiB, 1303 ms build, 36 ms run), `rpn` (156 KiB, 1308 ms, 34 ms), `settings_parser` (140 KiB, 1304 ms, 37 ms), `fraction_arithmetic` (156 KiB, 1289 ms, 34 ms), and `word_frequency` (160 KiB, 1313 ms, 22 ms) — all exited 0 with exact `expected.txt` output match.
     - `tests/programs` (pure Rattle with contracts & stdio/filesystem syscalls): `cat` (60 KiB, 1242 ms, exit 0, 24 B stdin→stdout match), `head` (96 KiB, 1256 ms, exit 0, 11 B first-line match), `cp` (96 KiB, 1253 ms, exit 1 on missing `in`, exit 0 on 28 B `in`→`out` match), and `save` (92 KiB, 1244 ms, exit 0, 24 B stdin→`out` match).
-- **macOS ARM64 (Phase 2 M1–M5)**:
+  - **Phase 1 M6**: Added `Unlinked::link_windows`, direct `rattle.exe verdict --target x86_64-windows` (verified fresh multi-crate proof pipeline → `app-proved.exe`, 57,344 B, `exit 42`, `17.40 s`), Windows `-O3` (`rattle.exe build -O3 --unproved --target x86_64-windows` on `bank`, `6.06 s`, 147,456 B, exact `expected.txt` match), and **4/4 multi-threaded concurrency suite** (`counter` exit 200 / 110,592 B, `forks` exit 3 / 106,496 B, `mutex` exit 0 / exact output / 122,880 B, `dekker` exit 0 / 98,304 B).
+- **macOS ARM64 (Phase 2 M1–M6)**:
   - Implemented the native AArch64 instruction encoder, 16 KiB Mach-O emitter with multi-dylib `LC_DYLD_CHAINED_FIXUPS`, and embedded ad-hoc `LC_CODE_SIGNATURE` via pure-Rattle SHA-256 (no `codesign`).
   - Built the native AArch64 baseline MIR compiler (`rattle-arm64`) and full Darwin ARM64 runtime (TLS, dyld args, static init fixups, detached pthreads, ulock wait/wake, stat/errno/openat/`getdirentries64`/`nanosleep`/`getpid`/`_sysconf` `sched_getaffinity` translation, `dyn` trait vtables, scalar SIMD fallback, 128-bit arithmetic and `Wide` intrinsics, FP ops, `±4 GiB` `ADRP+ADD+BLR` long calls), passing `std_full.rt` natively without `codesign`.
   - Verified full Apple Silicon native end-to-end compilation (Phase 2 M3): self-hosted `rattle-arm64-mac` (56 crates, 2.7 MB) and 76-crate `bootstrap-arm64` (50 MB, `--threads 4`) compiled `core` → `os` → `access` → `global` → `alloc` → `heap` → `std` → `std_full.rt` natively on macOS ARM64 into a 533 KiB self-signed Mach-O that passed all checks (`heap: ok`, `threads: total=2000`, `arg=hello-arg`, `fs: ok`, exit 0) with zero `codesign` or external tools.
@@ -31,6 +32,11 @@ Research preview. Not maintained and not accepting contributions.
   - Unified `--target aarch64-macos` into `rattle build --unproved` (Phase 2 M5), wired AArch64 `dyn` vtables (`Rvalue::TablePointer`, `FromTable`/`TablePart`, dynamic `SizeFrom`/`AlignFrom`/`IsSame`/method dispatch) and Darwin `_sysconf(58)` `sched_getaffinity` for automatic multi-core parallelism (~3.8× faster builds: ~85 s → ~22 s), and passed:
     - **9/9 practical programs on Apple Silicon macOS** via one-shot `rattle-mac build --unproved --target aarch64-macos` (zero `codesign`): `bank` (484 KiB, 23.23 s build, 204 ms run), `rpn` (597 KiB, 22.13 s, 216 ms), `settings_parser` (565 KiB, 22.16 s, 210 ms), `fraction_arithmetic` (565 KiB, 22.10 s, 204 ms), `word_frequency` (677 KiB, 22.19 s, 209 ms), `cat` (49 KiB, 21.85 s, 190 ms), `head` (339 KiB, 22.12 s, 225 ms), `cp` (307 KiB, 22.03 s, 203 ms, 13,893 B match), and `save` (290 KiB, 21.92 s, 200 ms, 15,500 B match).
     - **Cross-compilation Windows x86-64 → macOS ARM64**: `rattle.exe build --unproved --target aarch64-macos` compiled `bank` (`dyn std::error::Error`) directly on Windows 11 x64 into a 484 KiB self-signed Mach-O that executed directly on Apple Silicon macOS (`exit 0`, 258 ms, exact `expected.txt` match, zero `codesign`).
+  - **Phase 2 M6**:
+    - **AArch64 compact codegen** (`LDUR`/`STUR`, `LDP`/`STP`, and direct 4-byte `BL` with automatic >120 MiB fallback to `ADRP+ADD+BLR`): shrank `rattle-mac` from 137.2 MiB → **127.3 MiB** (`__text` 135.5 → 125.7 MiB, `OOB BL=0, OOB B=0`), `bank` from 484 → **436 KiB** (`-9.9%`, `21.81 s` from-source build, `193.8 ms` run), `rpn` from 597 → **532 KiB** (`-10.9%`), and `word_frequency` from 677 → **613 KiB** (`-9.5%`, `196.4 ms` run).
+    - **Direct `rattle verdict --target aarch64-macos`**: emits self-signed Apple Silicon Mach-O directly from verified AnTT theorems (`1.29–2.74 s`, 49 KiB, `exit 42`, zero `codesign`).
+    - **Prebuilt stdlib (`.rti`/`.rtc`/`.rtb`)**: building `core..std` once reduces incremental user builds by **~18–19.5×** (`bank`: `21.81 s` → **`1.12 s`**, `rpn`: `22.13 s` → **`1.23 s`**).
+    - **4/4 multi-threaded concurrency suite** on Apple Silicon macOS (zero `codesign`): `counter` (`1.06 s` build, `164.6 ms` run, 290 KiB, exit 200), `forks` (`1.02 s`, `198.0 ms`, 258 KiB, exit 3), `mutex` (`1.14 s`, `196.9 ms`, 403 KiB, exit 0, exact output), `dekker` (`1.03 s`, `196.3 ms`, 258 KiB, exit 0).
 
 ### Reproducible Build Scripts
 

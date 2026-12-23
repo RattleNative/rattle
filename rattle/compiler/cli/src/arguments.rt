@@ -87,7 +87,8 @@ options:
   --threads COUNT           how many threads to use (default: 1, or for build, up to one per processor)
   --seed NUMBER             what decides the interpret step's choices, such as its schedule (default: 0)
   --target TARGET           x86_64-linux (default), x86_64-windows, or aarch64-macos
-                            (`aarch64-macos` is supported with `build --unproved`)
+                            (`aarch64-macos` is supported with `build --unproved` and `verdict`;
+                             `x86_64-windows` with `build`, `link`, and `verdict`)
 
 options of build, object and verdict, which by default make a dev build. That specializes generic
 code, inlines small functions and allocates registers, and compiles quickly:

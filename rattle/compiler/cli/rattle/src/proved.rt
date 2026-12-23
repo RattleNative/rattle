@@ -16,8 +16,8 @@ ghost { from std.List use map };
 use crate::ids::Ids;
 use crate::{bodies, config, notes};
 use backend::{Built, Config, Program, Retry};
-use cli::arguments::Arguments;
-use cli::{disk, messages, mir_file};
+use cli::arguments::{Arguments, Target};
+use cli::{disk, messages, mir_file, steps};
 use codegen::BuildError;
 use object::Rope;
 use pool::Pool;
@@ -35,6 +35,54 @@ pub fn write_executable(
     config: RuntimeConfig,
     pool: &Pool,
 ) -> Result<(), String> {
+    if arguments.target == Target::Aarch64Macos {
+        if !verdict.assembly().is_empty() {
+            return Err(String::from(
+                "error: `--target aarch64-macos` verdict doesn't support `asm fn` yet",
+            ));
+        }
+        let ident = crate::build::whole::output_ident(arguments.output);
+        let macho_bytes = aarch64_baseline::lower::compile_units_with_foreign_symbols(
+            verdict.crates(),
+            verdict.limits(),
+            verdict.main(),
+            ident.as_bytes(),
+            &[],
+            &[],
+        )?;
+        ids.with_own()?;
+        disk::write_executable(arguments.output, &Rope::from_vec(macho_bytes))?;
+        return disk::note(
+            "AnTT verified the MIR semantics; `--target aarch64-macos` emission is not yet formally verified",
+        );
+    }
+    if arguments.target == Target::X86_64Windows {
+        if !verdict.assembly().is_empty() {
+            return Err(String::from(
+                "error: `--target x86_64-windows` verdict doesn't support `asm fn` yet",
+            ));
+        }
+        let hints = bodies::read_all(&arguments.bodies, verdict.limits())?;
+        let program = Program {
+            crates: verdict.crates(),
+            hints: hints.as_slice(),
+            assembly: &[],
+            main: verdict.main(),
+            limits: verdict.limits(),
+            runtime: config,
+        };
+        let built = build(arguments, program, config::of_whole_build(arguments), pool)?;
+        let bytes = built
+            .unlinked
+            .link_windows(verdict.limits(), config, pool)
+            .map_err(|error| steps::link_error(arguments, &error))?;
+        ids.with_own()?;
+        disk::write_executable(arguments.output, &bytes)?;
+        return disk::note(
+            "AnTT verified the MIR semantics; `--target x86_64-windows` PE32+ emission is not yet formally verified",
+        );
+    }
+
     let bytes = executable(arguments, verdict, config, pool)?;
     ids.with_own()?;
 

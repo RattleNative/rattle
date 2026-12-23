@@ -101,7 +101,7 @@ pub fn link_windows_program(
 /// importing `dll_symbols` from `dll_name` at IAT slots starting at `link::PE_DLL_FIRST_SLOT`.
 #[never_panics]
 pub fn link_windows_program_with_dll(
-    mut objects: Vec<Object>,
+    objects: Vec<Object>,
     main_crate: &str,
     dll: Option<(&str, &[String])>,
     limits: CompilationConfig,
@@ -110,9 +110,22 @@ pub fn link_windows_program_with_dll(
 ) -> Result<Rope, BuildError> {
     let main = declare_main(main_crate);
     let fills = fills::unproved(&[fills::holders(&objects, pool)])?;
+    link_windows_with_fills(objects, main, &fills, dll, limits, config, pool)
+}
+
+#[never_panics]
+pub(crate) fn link_windows_with_fills(
+    mut objects: Vec<Object>,
+    main: Declaration,
+    fills: &Fills,
+    dll: Option<(&str, &[String])>,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    pool: &Pool,
+) -> Result<Rope, BuildError> {
     let reserve = tables::stack_reserve();
     let calls = system_calls::in_objects(&objects, pool);
-    objects.push(runtime::windows_object(main, &calls, &fills, config, reserve));
+    objects.push(runtime::windows_object(main, &calls, fills, config, reserve));
     objects.push(tables::object(limits));
     objects.push(byte_routines());
 
