@@ -1,0 +1,23 @@
+//! Query a new PTY master, unlock its slave and round-trip the window size.
+#![dialect(Rust)]
+
+use std::os::linux;
+
+fn main() {
+    // O_RDWR | O_NOCTTY | O_CLOEXEC
+    let fd = linux::open(b"/dev/ptmx\0", 0x80102, 0);
+    assert!(fd >= 0);
+    let fd = fd as u32;
+    let mut number = [0xff; 4];
+    assert_eq!(linux::ioctl_tiocgptn(fd, 0x8004_5430, &mut number), 0);
+    assert_ne!(number, [0xff; 4]);
+    assert_eq!(linux::ioctl_tiocsptlck(fd, 0x4004_5431, Some(&[0; 4])), 0);
+
+    let size = [27, 0, 91, 0, 0x80, 2, 0xe0, 1];
+    assert_eq!(linux::ioctl_tiocswinsz(fd, 0x5414, Some(&size)), 0);
+    let mut readback = [0; 8];
+    assert_eq!(linux::ioctl_tiocgwinsz(fd, 0x5413, &mut readback), 0);
+    assert_eq!(readback, size);
+    // SAFETY: this is the descriptor returned by open above, still owned here.
+    assert_eq!(unsafe { linux::close(fd) }, 0);
+}

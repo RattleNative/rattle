@@ -69,7 +69,7 @@ A program can break these by its own calls, and no proof sees that:
 
 - Memory files, tmpfs, pipes, sockets and queues take memory outside the budget, so it can get itself killed. With huge pages, one touched byte may cost 2 MiB and a partial unmap may not free at once, so memory runs out sooner. A map of exactly 2 MiB asks for a huge page. Other multiples of 512 KiB get what Linux gives by default, any other size declines them, and a remap keeps that.
 - If it blocks a signal after a spawn, which std doesn't offer, one that Linux would have dropped can interrupt another thread or kill the process.
-- Its terminal may send a signal if it reads or writes there from the background, where surviving Ctrl-C can leave it, or if closing it makes the other end hang up.
+- Its terminal may send a signal if it reads or writes there from the background, where surviving Ctrl-C can leave it, or if closing it makes the other end hang up. A resize with `TIOCSWINSZ` can send `SIGWINCH` to the foreground process group. A PTY manager can keep itself out of that group by opening the master with `O_NOCTTY` and leaving the slave to a separate session.
 - An inherited descriptor needn't meet `may_open`. With an owner, a lease or a watch, or as the master of its terminal, it turns an ordinary call into a signal, and a full queue turns a blocked real-time one into `SIGIO`. It may also be the executable.
 - An inherited socket may have options that `may_pass` would refuse.
 - It can ask a service, as over a socket, to signal or trace it.

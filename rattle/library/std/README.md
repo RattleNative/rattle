@@ -121,6 +121,14 @@ No contract rules out:
 - A host's name is looked up in `/etc/hosts`, and then by asking the servers in `/etc/resolv.conf`. The look-up fails if either file is there and can't be read, but `localhost` needs no right to read them. Nothing reads `nsswitch.conf`, and a server's IPv4 addresses come first. `net::dns` has the resolver and its messages, for a program that chooses its own servers.
 - There is no `Command`, since the logic doesn't allow its calls.
 
+The [Linux PTY example](../../tests/programs/linux/pty/src/main.rt) opens a
+master with `O_NOCTTY`. In `std::os::linux`, `ioctl_tiocgptn` writes the slave
+number into four bytes. Pass a four-byte zero to `ioctl_tiocsptlck` to unlock
+the slave. `ioctl_tiocswinsz` takes the same eight-byte window size that
+`ioctl_tiocgwinsz` reads. Changing it can send `SIGWINCH` to the foreground
+process group. Rebuild the compiler and the standard library together when
+upgrading from a version without these calls.
+
 ### Threads and locks
 
 - `spawn` aborts when it is refused a thread, as `Box::new` does when it is refused memory. A `Builder` gives `Err` instead, always error 11, of kind `WouldBlock`. It drops the closure, which therefore needs `Drop`. It still aborts if the heap is full.
