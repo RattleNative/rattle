@@ -341,6 +341,9 @@ pub from Rattle.std.crate.proofs.System.Linux.Wrappers {𝓁} use
     os-linux-fcntl_get_seals-by_hand, os-linux-fcntl_get_seals-io-by_hand,
     os-linux-ioctl_tcgets-by_hand, os-linux-ioctl_tcgets-io-by_hand,
     os-linux-ioctl_tiocgwinsz-by_hand, os-linux-ioctl_tiocgwinsz-io-by_hand,
+    os-linux-ioctl_tiocgptn-by_hand, os-linux-ioctl_tiocgptn-io-by_hand,
+    os-linux-ioctl_tiocsptlck-by_hand, os-linux-ioctl_tiocsptlck-io-by_hand,
+    os-linux-ioctl_tiocswinsz-by_hand, os-linux-ioctl_tiocswinsz-io-by_hand,
     os-linux-ioctl_fionread-by_hand, os-linux-ioctl_fionread-io-by_hand,
     os-linux-ioctl_tiocoutq-by_hand, os-linux-ioctl_tiocoutq-io-by_hand,
     os-linux-ioctl_fionbio-by_hand, os-linux-ioctl_fionbio-io-by_hand,
@@ -553,9 +556,8 @@ pub from Rattle.std.crate.proofs.System.Io.Filling {𝓁} use
     io-filling-read-by_hand, io-filling-read-io-by_hand
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 pub from Rattle.std.crate.proofs.Collections.Deque.Elements use
+    on_positions as collections-vec_deque-ring-default_tactic,
     on_rings as collections-vec_deque-default_tactic
-pub from Rattle.std.crate.proofs.Collections.Deque.Elements use
-    on_positions as collections-vec_deque-ring-default_tactic
 pub from Rattle.std.crate.proofs.Collections.Ordered.Walks.Ranges {𝓁} use
     on_walks as collections-btree_map-iter-default_tactic,
     on_walks as collections-btree_map-ranges-default_tactic,

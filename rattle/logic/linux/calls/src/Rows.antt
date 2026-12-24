@@ -309,6 +309,12 @@ rows = [
   row "ioctl_tcgets" Sysno.ioctl 16 Model.zero [ Model.int, Model.const 21505, Model.outStruct 36 ],
   row "ioctl_tiocgwinsz" Sysno.ioctl 16 Model.zero
       [ Model.int, Model.const 21523, Model.outStruct 8 ],
+  row "ioctl_tiocgptn" Sysno.ioctl 16 Model.zero
+      [ Model.int, Model.const 2147767344, Model.outStruct 4 ],
+  row "ioctl_tiocsptlck" Sysno.ioctl 16 Model.zero
+      [ Model.int, Model.const 1074025521, Model.inStruct 4 ],
+  row "ioctl_tiocswinsz" Sysno.ioctl 16 Model.zero
+      [ Model.int, Model.const 21524, Model.inStruct 8 ],
   row "ioctl_fionread" Sysno.ioctl 16 Model.zero
       [ Model.int, Model.const 21531, Model.outStruct 4 ],
   row "ioctl_tiocoutq" Sysno.ioctl 16 Model.zero

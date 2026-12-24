@@ -279,10 +279,13 @@ vetted = [
   ("fcntl_getpipe_sz", Sysno.fcntl, any_arguments),
   ("fcntl_add_seals", Sysno.fcntl, any_arguments),
   ("fcntl_get_seals", Sysno.fcntl, any_arguments),
-  -- Only commands that ask about a file, set whether it blocks, or copy another file into it as
-  -- `write` would. Some others send signals, open devices or discard a disk.
+  -- Allow file queries, nonblocking mode, cloning, and fixed-size PTY operations.
+  -- Resizing can notify the foreground process group with SIGWINCH.
   ("ioctl_tcgets", Sysno.ioctl, tested),
   ("ioctl_tiocgwinsz", Sysno.ioctl, tested),
+  ("ioctl_tiocgptn", Sysno.ioctl, tested),
+  ("ioctl_tiocsptlck", Sysno.ioctl, tested),
+  ("ioctl_tiocswinsz", Sysno.ioctl, tested),
   ("ioctl_fionread", Sysno.ioctl, tested),
   ("ioctl_tiocoutq", Sysno.ioctl, tested),
   ("ioctl_fionbio", Sysno.ioctl, tested),
@@ -414,6 +417,9 @@ commands = [
   ("fcntl_get_seals", [ Abi.F_GET_SEALS ]),
   ("ioctl_tcgets", [ Abi.TCGETS ]),
   ("ioctl_tiocgwinsz", [ Abi.TIOCGWINSZ ]),
+  ("ioctl_tiocgptn", [ Abi.TIOCGPTN ]),
+  ("ioctl_tiocsptlck", [ Abi.TIOCSPTLCK ]),
+  ("ioctl_tiocswinsz", [ Abi.TIOCSWINSZ ]),
   ("ioctl_fionread", [ Abi.FIONREAD ]),
   ("ioctl_tiocoutq", [ Abi.TIOCOUTQ ]),
   ("ioctl_fionbio", [ Abi.FIONBIO ]),

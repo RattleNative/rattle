@@ -1,0 +1,8 @@
+load("//tests:defs.bzl", "program_test")
+
+# Needs a real Linux PTY master. The interpreter has no device files.
+program_test(
+    name = "pty",
+    interpret = False,
+    deps = ["//library/std"],
+)
