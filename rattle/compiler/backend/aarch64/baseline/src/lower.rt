@@ -3141,6 +3141,523 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
         Ok(true)
     }
 
+    fn emit_with_storage_setup(&mut self, local: Local, ty: Ty) -> Result<(), String> {
+        let idx = self.next_storage;
+        self.next_storage += 1;
+        if idx >= self.abi.storage_slots.len() {
+            return Err(String::from("error: WithStorage slot index out of bounds"));
+        }
+        let storage = self.abi.storage_slots[idx];
+        let cty = self.resolve_ty(ty)?;
+        let lay = layout_of(self.st.types, cty)?;
+        if storage.size != lay.size() {
+            return Err(format!(
+                "error: WithStorage slot size mismatch (expected {}, got {})",
+                lay.size(),
+                storage.size
+            ));
+        }
+        let dst_slot = self.local_slot(local)?;
+        if !dst_slot.unused {
+            let dst_is_gpr = matches!(dst_slot.home, LocalHome::Gpr(_))
+                || (matches!(dst_slot.home, LocalHome::Stack)
+                    && self.is_scalar_gpr(dst_slot.ty, dst_slot.size));
+            if dst_is_gpr {
+                self.invalidate_fp_cache_local(local);
+                let rd = self.dst_gpr_reg(local, XZR, XZR)?;
+                emit_fp_rel_addr(&mut self.st.asm, rd, storage.fp_offset);
+            } else {
+                emit_fp_rel_addr(&mut self.st.asm, X9, storage.fp_offset);
+                self.store_scalar_to_local(X9, local)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn try_emit_fused_signed_add_ov(
+        &mut self,
+        res: Local,
+        bop: BinaryOp,
+        ty: Ty,
+        a: Operand,
+        b: Operand,
+        c1: Local,
+        ty1: Ty,
+        r1: Local,
+        a1: Operand,
+        c2: Local,
+        ty2: Ty,
+        b2: Operand,
+        ov: Local,
+        x1: Local,
+        x2: Local,
+        ov1: Local,
+        on_true: Body<'u>,
+        on_false: Body<'u>,
+    ) -> Result<bool, String> {
+        if !matches!(bop, BinaryOp::Add(m) if !matches!(m, Mode::Saturating)) {
+            return Ok(false);
+        }
+        if r1 != res || ov1 != ov || ty1 != ty || ty2 != ty {
+            return Ok(false);
+        }
+        if !((x1 == c1 && x2 == c2) || (x1 == c2 && x2 == c1)) {
+            return Ok(false);
+        }
+        if c1 == c2 || c1 == ov || c2 == ov || c1 == res || c2 == res || ov == res {
+            return Ok(false);
+        }
+        if !body_is_empty(on_false)
+            || !body_always_diverges(on_true.clone())
+            || body_has_with_storage(on_true.clone())
+            || body_has_exit_ge(on_true.clone(), 0)
+        {
+            return Ok(false);
+        }
+        let a = self.resolve_op(a);
+        let b = self.resolve_op(b);
+        let a1 = self.resolve_op(a1);
+        let b2 = self.resolve_op(b2);
+        let matched_order = (a1 == a && b2 == b) || (a1 == b && b2 == a);
+        if !matched_order {
+            return Ok(false);
+        }
+        if a == Operand::Copy(res) || b == Operand::Copy(res) {
+            return Ok(false);
+        }
+        let cty = self.resolve_ty(ty)?;
+        let lay = layout_of(self.st.types, cty)?;
+        if lay.size() != 8 || !is_signed_scalar(self.st.types, cty) {
+            return Ok(false);
+        }
+        let res_slot = self.local_slot(res)?;
+        let res_is_gpr = matches!(res_slot.home, LocalHome::Gpr(_))
+            || (matches!(res_slot.home, LocalHome::Stack)
+                && self.is_scalar_gpr(res_slot.ty, res_slot.size));
+        if !res_is_gpr || res_slot.size != 8 {
+            return Ok(false);
+        }
+        let c1_slot = self.local_slot(c1)?;
+        let c2_slot = self.local_slot(c2)?;
+        let ov_slot = self.local_slot(ov)?;
+        let c1_i = c1 as usize;
+        let c2_i = c2 as usize;
+        let ov_i = ov as usize;
+        if c1_slot.temp_uses != 1
+            || !matches!(c1_slot.home, LocalHome::Stack)
+            || c1_i >= self.rem_temp_uses.len()
+            || self.rem_temp_uses[c1_i] != 1
+            || c2_slot.temp_uses != 1
+            || !matches!(c2_slot.home, LocalHome::Stack)
+            || c2_i >= self.rem_temp_uses.len()
+            || self.rem_temp_uses[c2_i] != 1
+            || ov_slot.temp_uses != 1
+            || !matches!(ov_slot.home, LocalHome::Stack)
+            || ov_i >= self.rem_temp_uses.len()
+            || self.rem_temp_uses[ov_i] != 1
+        {
+            return Ok(false);
+        }
+        let rn = self.operand_in_gpr_exact(X9, 8, true, a)?;
+        let rm = self.operand_in_gpr_exact_avoid(X10, 8, true, b, rn)?;
+        self.rem_temp_uses[c1_i] = 0;
+        self.rem_temp_uses[c2_i] = 0;
+        self.rem_temp_uses[ov_i] = 0;
+        self.invalidate_alias_dst(c1);
+        self.invalidate_gpr_cache_local(c1);
+        self.invalidate_fp_cache_local(c1);
+        self.invalidate_alias_dst(c2);
+        self.invalidate_gpr_cache_local(c2);
+        self.invalidate_fp_cache_local(c2);
+        self.invalidate_alias_dst(ov);
+        self.invalidate_gpr_cache_local(ov);
+        self.invalidate_fp_cache_local(ov);
+        self.invalidate_alias_dst(res);
+        self.invalidate_fp_cache_local(res);
+        let rd = self.dst_gpr_reg(res, rn, rm)?;
+        self.st.asm.emit(Inst::AddsReg {
+            width: Width::W64,
+            rd,
+            rn,
+            rm,
+            shift: Shift::Lsl,
+            amount: 0,
+        });
+        let cold_lbl = self.st.asm.new_label();
+        self.st.asm.b_cond_label(Cond::Vs, cold_lbl);
+        let snap = self.snapshot_caches();
+        self.cold_blocks.push(DeferredCold {
+            lbl: cold_lbl,
+            body: on_true,
+            snap: Some(snap),
+        });
+        Ok(true)
+    }
+
+    fn try_emit_fused_wide_checked(
+        &mut self,
+        w: Local,
+        wop: WideOp,
+        ty: Ty,
+        args: mir::List<'u, Operand>,
+        ov: Local,
+        val: Local,
+        on_true: Body<'u>,
+        on_false: Body<'u>,
+        val_before_cond: bool,
+    ) -> Result<bool, String> {
+        if !matches!(
+            wop,
+            WideOp::OverflowingMul | WideOp::OverflowingAdd | WideOp::OverflowingSub
+        ) {
+            return Ok(false);
+        }
+        if ov == w || val == w || val == ov {
+            return Ok(false);
+        }
+        let w_slot = self.local_slot(w)?;
+        let ov_slot = self.local_slot(ov)?;
+        let val_slot = self.local_slot(val)?;
+        let ov_i = ov as usize;
+        if !w_slot.wide_temp
+            || ov_slot.temp_uses != 1
+            || !matches!(ov_slot.home, LocalHome::Stack)
+            || ov_i >= self.rem_temp_uses.len()
+            || self.rem_temp_uses[ov_i] != 1
+        {
+            return Ok(false);
+        }
+        let val_is_gpr = matches!(val_slot.home, LocalHome::Gpr(_))
+            || (matches!(val_slot.home, LocalHome::Stack)
+                && self.is_scalar_gpr(val_slot.ty, val_slot.size));
+        if !val_is_gpr || val_slot.size != 8 {
+            return Ok(false);
+        }
+        if !body_is_empty(on_false)
+            || !body_always_diverges(on_true.clone())
+            || body_has_with_storage(on_true.clone())
+            || body_has_exit_ge(on_true.clone(), 0)
+        {
+            return Ok(false);
+        }
+        let mut ops = Vec::new();
+        let mut ait = args;
+        while let Some(a) = ait.next() {
+            ops.push(a);
+        }
+        if ops.len() != 2 {
+            return Ok(false);
+        }
+        let res_ty = self.resolve_ty(ty)?;
+        let _ = layout_of(self.st.types, res_ty)?;
+        let shape = shape_of(self.st.types, res_ty).map_err(|e| format!("{e} [wide_fused]"))?;
+        let Some((_off0, fty0)) = shape.field(0, 0) else {
+            return Ok(false);
+        };
+        let lay0 = layout_of(self.st.types, fty0)?;
+        if lay0.size() != 8 {
+            return Ok(false);
+        }
+        let signed = is_signed_scalar(self.st.types, fty0);
+        let rn = self.operand_in_gpr_exact(X9, 8, signed, ops[0])?;
+        let rm = self.operand_in_gpr_exact_avoid(X10, 8, signed, ops[1], rn)?;
+        self.rem_temp_uses[ov_i] = 0;
+        self.invalidate_alias_dst(w);
+        self.invalidate_gpr_cache_local(w);
+        self.invalidate_fp_cache_local(w);
+        self.invalidate_alias_dst(ov);
+        self.invalidate_gpr_cache_local(ov);
+        self.invalidate_fp_cache_local(ov);
+        let ov_cond = match wop {
+            WideOp::OverflowingMul => {
+                self.st.asm.emit(Inst::Mul { width: Width::W64, rd: X11, rn, rm });
+                if signed {
+                    self.st.asm.emit(Inst::Smulh { rd: X13, rn, rm });
+                    self.st.asm.emit(Inst::AsrImm { width: Width::W64, rd: X14, rn: X11, shift: 63 });
+                    self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X13, rm: X14 });
+                } else {
+                    self.st.asm.emit(Inst::Umulh { rd: X13, rn, rm });
+                    self.st.asm.emit(Inst::CmpReg { width: Width::W64, rn: X13, rm: XZR });
+                }
+                Cond::Ne
+            }
+            WideOp::OverflowingAdd => {
+                self.st.asm.emit(Inst::AddsReg {
+                    width: Width::W64,
+                    rd: X11,
+                    rn,
+                    rm,
+                    shift: Shift::Lsl,
+                    amount: 0,
+                });
+                if signed { Cond::Vs } else { Cond::Cs }
+            }
+            _ => {
+                self.st.asm.emit(Inst::SubsReg {
+                    width: Width::W64,
+                    rd: X11,
+                    rn,
+                    rm,
+                    shift: Shift::Lsl,
+                    amount: 0,
+                });
+                if signed { Cond::Vs } else { Cond::Cc }
+            }
+        };
+        if val_before_cond {
+            self.invalidate_alias_dst(val);
+            self.invalidate_fp_cache_local(val);
+            let rd = self.dst_gpr_reg(val, X11, XZR)?;
+            if rd != X11 {
+                self.st.asm.emit(Inst::MovReg { width: Width::W64, rd, rm: X11 });
+            }
+            let cold_lbl = self.st.asm.new_label();
+            self.st.asm.b_cond_label(ov_cond, cold_lbl);
+            let snap = self.snapshot_caches();
+            self.cold_blocks.push(DeferredCold {
+                lbl: cold_lbl,
+                body: on_true,
+                snap: Some(snap),
+            });
+        } else {
+            let cold_lbl = self.st.asm.new_label();
+            self.st.asm.b_cond_label(ov_cond, cold_lbl);
+            let snap = self.snapshot_caches();
+            self.cold_blocks.push(DeferredCold {
+                lbl: cold_lbl,
+                body: on_true,
+                snap: Some(snap),
+            });
+            self.invalidate_alias_dst(val);
+            self.invalidate_fp_cache_local(val);
+            let rd = self.dst_gpr_reg(val, X11, XZR)?;
+            if rd != X11 {
+                self.st.asm.emit(Inst::MovReg { width: Width::W64, rd, rm: X11 });
+            }
+        }
+        Ok(true)
+    }
+
+    fn try_emit_fused_const_addsub_ov(
+        &mut self,
+        res: Local,
+        bop: BinaryOp,
+        ty: Ty,
+        a: Operand,
+        b: Operand,
+        ov: Local,
+        cmp_op: BinaryOp,
+        ty1: Ty,
+        r1: Local,
+        a1: Operand,
+        ov1: Local,
+        on_true: Body<'u>,
+        on_false: Body<'u>,
+    ) -> Result<bool, String> {
+        let is_add = match (bop, cmp_op) {
+            (BinaryOp::Add(m), BinaryOp::Lt) if !matches!(m, Mode::Saturating) => true,
+            (BinaryOp::Sub(m), BinaryOp::Gt) if !matches!(m, Mode::Saturating) => false,
+            _ => return Ok(false),
+        };
+        if r1 != res || ov1 != ov || ty1 != ty || ov == res {
+            return Ok(false);
+        }
+        if !body_is_empty(on_false)
+            || !body_always_diverges(on_true.clone())
+            || body_has_with_storage(on_true.clone())
+            || body_has_exit_ge(on_true.clone(), 0)
+        {
+            return Ok(false);
+        }
+        let a = self.resolve_op(a);
+        let b = self.resolve_op(b);
+        let a1 = self.resolve_op(a1);
+        if a1 != a || a == Operand::Copy(res) {
+            return Ok(false);
+        }
+        let Operand::Constant(_, b_bits) = b else {
+            return Ok(false);
+        };
+        if (b_bits as i64) < 0 {
+            return Ok(false);
+        }
+        let cty = self.resolve_ty(ty)?;
+        let lay = layout_of(self.st.types, cty)?;
+        if lay.size() != 8 || !is_signed_scalar(self.st.types, cty) {
+            return Ok(false);
+        }
+        let res_slot = self.local_slot(res)?;
+        let res_is_gpr = matches!(res_slot.home, LocalHome::Gpr(_))
+            || (matches!(res_slot.home, LocalHome::Stack)
+                && self.is_scalar_gpr(res_slot.ty, res_slot.size));
+        if !res_is_gpr || res_slot.size != 8 {
+            return Ok(false);
+        }
+        let ov_slot = self.local_slot(ov)?;
+        let ov_i = ov as usize;
+        if ov_slot.temp_uses != 1
+            || !matches!(ov_slot.home, LocalHome::Stack)
+            || ov_i >= self.rem_temp_uses.len()
+            || self.rem_temp_uses[ov_i] != 1
+        {
+            return Ok(false);
+        }
+        let imm_opt = if b_bits <= 4095 {
+            Some((b_bits as u16, false))
+        } else if (b_bits & 0xFFF) == 0 && (b_bits >> 12) <= 4095 {
+            Some(((b_bits >> 12) as u16, true))
+        } else {
+            None
+        };
+        let rn = self.operand_in_gpr_exact(X9, 8, true, a)?;
+        self.rem_temp_uses[ov_i] = 0;
+        self.invalidate_alias_dst(ov);
+        self.invalidate_gpr_cache_local(ov);
+        self.invalidate_fp_cache_local(ov);
+        self.invalidate_alias_dst(res);
+        self.invalidate_fp_cache_local(res);
+        if let Some((imm12, shift12)) = imm_opt {
+            let rd = self.dst_gpr_reg(res, rn, XZR)?;
+            if is_add {
+                self.st.asm.emit(Inst::AddsImm { width: Width::W64, rd, rn, imm12, shift12 });
+            } else {
+                self.st.asm.emit(Inst::SubsImm { width: Width::W64, rd, rn, imm12, shift12 });
+            }
+        } else {
+            let rm = self.operand_in_gpr_exact_avoid(X10, 8, true, b, rn)?;
+            let rd = self.dst_gpr_reg(res, rn, rm)?;
+            if is_add {
+                self.st.asm.emit(Inst::AddsReg { width: Width::W64, rd, rn, rm, shift: Shift::Lsl, amount: 0 });
+            } else {
+                self.st.asm.emit(Inst::SubsReg { width: Width::W64, rd, rn, rm, shift: Shift::Lsl, amount: 0 });
+            }
+        }
+        let cold_lbl = self.st.asm.new_label();
+        self.st.asm.b_cond_label(Cond::Vs, cold_lbl);
+        let snap = self.snapshot_caches();
+        self.cold_blocks.push(DeferredCold {
+            lbl: cold_lbl,
+            body: on_true,
+            snap: Some(snap),
+        });
+        Ok(true)
+    }
+
+    fn try_emit_fused_shift_alu(
+        &mut self,
+        sh_tmp: Local,
+        sh_op: BinaryOp,
+        ty: Ty,
+        src: Operand,
+        sh_amt: Operand,
+        dst: Local,
+        alu_op: BinaryOp,
+        ty2: Ty,
+        x: Operand,
+        y: Operand,
+    ) -> Result<bool, String> {
+        let is_shl = match sh_op {
+            BinaryOp::Shl(_) => true,
+            BinaryOp::Shr(_) => false,
+            _ => return Ok(false),
+        };
+        if !matches!(
+            alu_op,
+            BinaryOp::Add(Mode::Strict | Mode::Wrapping)
+                | BinaryOp::Sub(Mode::Strict | Mode::Wrapping)
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+        ) {
+            return Ok(false);
+        }
+        if ty2 != ty {
+            return Ok(false);
+        }
+        let cty = self.resolve_ty(ty)?;
+        let lay = layout_of(self.st.types, cty)?;
+        let is_float = matches!(self.st.types.view(cty), View::Scalar(Ty::Float(_) | Ty::MaybeNan(_)));
+        if lay.size() != 8 || is_float {
+            return Ok(false);
+        }
+        let signed = is_signed_scalar(self.st.types, cty);
+        let sh_slot = self.local_slot(sh_tmp)?;
+        let sh_i = sh_tmp as usize;
+        if sh_slot.temp_uses != 1
+            || !matches!(sh_slot.home, LocalHome::Stack)
+            || sh_i >= self.rem_temp_uses.len()
+            || self.rem_temp_uses[sh_i] != 1
+        {
+            return Ok(false);
+        }
+        let dst_slot = self.local_slot(dst)?;
+        let dst_is_gpr = matches!(dst_slot.home, LocalHome::Gpr(_))
+            || (matches!(dst_slot.home, LocalHome::Stack)
+                && self.is_scalar_gpr(dst_slot.ty, dst_slot.size));
+        if !dst_is_gpr || dst_slot.size != 8 {
+            return Ok(false);
+        }
+        let sh_amt = self.resolve_op(sh_amt);
+        let Operand::Constant(_, sh_bits) = sh_amt else {
+            return Ok(false);
+        };
+        let is_wrapping_shift = matches!(sh_op, BinaryOp::Shl(Mode::Wrapping) | BinaryOp::Shr(Mode::Wrapping));
+        if sh_bits >= 64 && !is_wrapping_shift {
+            return Ok(false);
+        }
+        let src = self.resolve_op(src);
+        if src == Operand::Copy(sh_tmp) {
+            return Ok(false);
+        }
+        let x = self.resolve_op(x);
+        let y = self.resolve_op(y);
+        let other = if y == Operand::Copy(sh_tmp) && x != Operand::Copy(sh_tmp) {
+            x
+        } else if x == Operand::Copy(sh_tmp)
+            && y != Operand::Copy(sh_tmp)
+            && !matches!(alu_op, BinaryOp::Sub(_))
+        {
+            y
+        } else {
+            return Ok(false);
+        };
+        let shift = if is_shl {
+            Shift::Lsl
+        } else if signed {
+            Shift::Asr
+        } else {
+            Shift::Lsr
+        };
+        let amount = (sh_bits & 63) as u8;
+        let rn = self.operand_in_gpr_exact(X9, 8, signed, other)?;
+        let rm = self.operand_in_gpr_exact_avoid(X10, 8, signed, src, rn)?;
+        self.rem_temp_uses[sh_i] = 0;
+        self.invalidate_alias_dst(sh_tmp);
+        self.invalidate_gpr_cache_local(sh_tmp);
+        self.invalidate_fp_cache_local(sh_tmp);
+        self.invalidate_alias_dst(dst);
+        self.invalidate_fp_cache_local(dst);
+        let rd = self.dst_gpr_reg(dst, rn, rm)?;
+        match alu_op {
+            BinaryOp::Add(_) => {
+                self.st.asm.emit(Inst::AddReg { width: Width::W64, rd, rn, rm, shift, amount });
+            }
+            BinaryOp::Sub(_) => {
+                self.st.asm.emit(Inst::SubReg { width: Width::W64, rd, rn, rm, shift, amount });
+            }
+            BinaryOp::BitAnd => {
+                self.st.asm.emit(Inst::AndReg { width: Width::W64, rd, rn, rm, shift, amount });
+            }
+            BinaryOp::BitOr => {
+                self.st.asm.emit(Inst::OrrReg { width: Width::W64, rd, rn, rm, shift, amount });
+            }
+            _ => {
+                self.st.asm.emit(Inst::EorReg { width: Width::W64, rd, rn, rm, shift, amount });
+            }
+        }
+        Ok(true)
+    }
+
     fn emit_body_linear(&mut self, body: Body<'u>) -> Result<(), String> {
         self.emit_body_linear_opts(body, false, false)
     }
@@ -3155,9 +3672,25 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
         let mut s0 = it.next();
         let mut s1 = it.next();
         let mut s2 = it.next();
+        let mut s3 = it.next();
+        let mut s4 = it.next();
         while let Some(stmt) = s0 {
             if skip_trailing_exit0 && s1.is_none() && matches!(stmt, Statement::Exit(0)) {
                 break;
+            }
+            if s1.is_none() && (skip_trailing_exit0 || tail_return) {
+                match stmt {
+                    Statement::WithStorage(local, ty, inner) => {
+                        self.emit_with_storage_setup(local, ty)?;
+                        self.emit_body_linear_opts(inner, skip_trailing_exit0, tail_return)?;
+                        break;
+                    }
+                    Statement::WithWitness(_, _, _, _, inner) => {
+                        self.emit_body_linear_opts(inner, skip_trailing_exit0, tail_return)?;
+                        break;
+                    }
+                    _ => {}
+                }
             }
             if tail_return && s1.is_none() {
                 if let Statement::Return(op) = stmt {
@@ -3167,61 +3700,174 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 }
             }
             let mut fused_count = 0usize;
-            if let Statement::Assign(cmp_dst, Rvalue::Binary(bop, ty, a, b)) = &stmt {
-                if matches!(
-                    bop,
-                    BinaryOp::Eq
-                        | BinaryOp::Ne
-                        | BinaryOp::Lt
-                        | BinaryOp::Le
-                        | BinaryOp::Gt
-                        | BinaryOp::Ge
-                ) {
-                    if let Some(Statement::Cond(Operand::Copy(test_local), on_true, on_false)) = &s1 {
-                        if *test_local == *cmp_dst {
-                            if self.try_emit_fused_cmp_cond(
-                                *cmp_dst,
-                                None,
-                                *bop,
+            // Fusion 1 (5-stmt): signed 64-bit add overflow check -> ADDS + B.VS
+            if let (
+                Statement::Assign(res, Rvalue::Binary(bop, ty, a, b)),
+                Some(Statement::Assign(c1, Rvalue::Binary(BinaryOp::Lt, ty1, Operand::Copy(r1), a1))),
+                Some(Statement::Assign(c2, Rvalue::Binary(BinaryOp::Lt, ty2, b2, Operand::Constant(_, 0)))),
+                Some(Statement::Assign(ov, Rvalue::Binary(BinaryOp::Ne, Ty::Bool, Operand::Copy(x1), Operand::Copy(x2)))),
+                Some(Statement::Cond(Operand::Copy(ov1), on_true, on_false)),
+            ) = (&stmt, &s1, &s2, &s3, &s4)
+            {
+                if self.try_emit_fused_signed_add_ov(
+                    *res,
+                    *bop,
+                    *ty,
+                    *a,
+                    *b,
+                    *c1,
+                    *ty1,
+                    *r1,
+                    *a1,
+                    *c2,
+                    *ty2,
+                    *b2,
+                    *ov,
+                    *x1,
+                    *x2,
+                    *ov1,
+                    on_true.clone(),
+                    on_false.clone(),
+                )? {
+                    fused_count = 5;
+                }
+            }
+            // Fusion 2 (4-stmt): Wide(OverflowingMul/Add/Sub) + Extract(0/1) + Cond
+            if fused_count == 0 {
+                if let Statement::Assign(w, Rvalue::Intrinsic(Intrinsic::Wide(wop, ty), args)) = &stmt {
+                    if let (
+                        Some(Statement::Assign(ov, Rvalue::Extract(Operand::Copy(w1), 0, 1))),
+                        Some(Statement::Cond(Operand::Copy(ov1), on_true, on_false)),
+                        Some(Statement::Assign(val, Rvalue::Extract(Operand::Copy(w2), 0, 0))),
+                    ) = (&s1, &s2, &s3)
+                    {
+                        if *w1 == *w && *w2 == *w && *ov1 == *ov {
+                            if self.try_emit_fused_wide_checked(
+                                *w,
+                                *wop,
                                 *ty,
-                                *a,
-                                *b,
+                                args.clone(),
+                                *ov,
+                                *val,
                                 on_true.clone(),
                                 on_false.clone(),
+                                false,
                             )? {
-                                fused_count = 2;
+                                fused_count = 4;
                             }
                         }
                     }
                     if fused_count == 0 {
                         if let (
-                            Some(Statement::Assign(mid, rv_mid)),
-                            Some(Statement::Cond(Operand::Copy(test_local), on_true, on_false)),
-                        ) = (&s1, &s2)
+                            Some(Statement::Assign(val, Rvalue::Extract(Operand::Copy(w1), 0, 0))),
+                            Some(Statement::Assign(ov, Rvalue::Extract(Operand::Copy(w2), 0, 1))),
+                            Some(Statement::Cond(Operand::Copy(ov1), on_true, on_false)),
+                        ) = (&s1, &s2, &s3)
                         {
-                            if *test_local == *mid && *mid != *cmp_dst {
-                                let mid_is_id = match rv_mid {
-                                    Rvalue::Operand(Operand::Copy(c)) => *c == *cmp_dst,
-                                    Rvalue::Binary(BinaryOp::Ne, Ty::Bool, Operand::Copy(c), Operand::Constant(_, 0))
-                                    | Rvalue::Binary(BinaryOp::Ne, Ty::Bool, Operand::Constant(_, 0), Operand::Copy(c))
-                                    | Rvalue::Binary(BinaryOp::Eq, Ty::Bool, Operand::Copy(c), Operand::Constant(_, 1))
-                                    | Rvalue::Binary(BinaryOp::Eq, Ty::Bool, Operand::Constant(_, 1), Operand::Copy(c)) => {
-                                        *c == *cmp_dst
-                                    }
-                                    _ => false,
-                                };
-                                if mid_is_id {
-                                    if self.try_emit_fused_cmp_cond(
-                                        *cmp_dst,
-                                        Some(*mid),
-                                        *bop,
-                                        *ty,
-                                        *a,
-                                        *b,
-                                        on_true.clone(),
-                                        on_false.clone(),
-                                    )? {
-                                        fused_count = 3;
+                            if *w1 == *w && *w2 == *w && *ov1 == *ov {
+                                if self.try_emit_fused_wide_checked(
+                                    *w,
+                                    *wop,
+                                    *ty,
+                                    args.clone(),
+                                    *ov,
+                                    *val,
+                                    on_true.clone(),
+                                    on_false.clone(),
+                                    true,
+                                )? {
+                                    fused_count = 4;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Fusion 3 (3-stmt): signed 64-bit add/sub by non-negative const overflow check -> ADDS/SUBS + B.VS
+            if fused_count == 0 {
+                if let (
+                    Statement::Assign(res, Rvalue::Binary(bop, ty, a, b)),
+                    Some(Statement::Assign(ov, Rvalue::Binary(cmp_op, ty1, Operand::Copy(r1), a1))),
+                    Some(Statement::Cond(Operand::Copy(ov1), on_true, on_false)),
+                ) = (&stmt, &s1, &s2)
+                {
+                    if self.try_emit_fused_const_addsub_ov(
+                        *res,
+                        *bop,
+                        *ty,
+                        *a,
+                        *b,
+                        *ov,
+                        *cmp_op,
+                        *ty1,
+                        *r1,
+                        *a1,
+                        *ov1,
+                        on_true.clone(),
+                        on_false.clone(),
+                    )? {
+                        fused_count = 3;
+                    }
+                }
+            }
+            // Fusion 4 (2-stmt / 3-stmt): compare + branch
+            if fused_count == 0 {
+                if let Statement::Assign(cmp_dst, Rvalue::Binary(bop, ty, a, b)) = &stmt {
+                    if matches!(
+                        bop,
+                        BinaryOp::Eq
+                            | BinaryOp::Ne
+                            | BinaryOp::Lt
+                            | BinaryOp::Le
+                            | BinaryOp::Gt
+                            | BinaryOp::Ge
+                    ) {
+                        if let Some(Statement::Cond(Operand::Copy(test_local), on_true, on_false)) = &s1 {
+                            if *test_local == *cmp_dst {
+                                if self.try_emit_fused_cmp_cond(
+                                    *cmp_dst,
+                                    None,
+                                    *bop,
+                                    *ty,
+                                    *a,
+                                    *b,
+                                    on_true.clone(),
+                                    on_false.clone(),
+                                )? {
+                                    fused_count = 2;
+                                }
+                            }
+                        }
+                        if fused_count == 0 {
+                            if let (
+                                Some(Statement::Assign(mid, rv_mid)),
+                                Some(Statement::Cond(Operand::Copy(test_local), on_true, on_false)),
+                            ) = (&s1, &s2)
+                            {
+                                if *test_local == *mid && *mid != *cmp_dst {
+                                    let mid_is_id = match rv_mid {
+                                        Rvalue::Operand(Operand::Copy(c)) => *c == *cmp_dst,
+                                        Rvalue::Binary(BinaryOp::Ne, Ty::Bool, Operand::Copy(c), Operand::Constant(_, 0))
+                                        | Rvalue::Binary(BinaryOp::Ne, Ty::Bool, Operand::Constant(_, 0), Operand::Copy(c))
+                                        | Rvalue::Binary(BinaryOp::Eq, Ty::Bool, Operand::Copy(c), Operand::Constant(_, 1))
+                                        | Rvalue::Binary(BinaryOp::Eq, Ty::Bool, Operand::Constant(_, 1), Operand::Copy(c)) => {
+                                            *c == *cmp_dst
+                                        }
+                                        _ => false,
+                                    };
+                                    if mid_is_id {
+                                        if self.try_emit_fused_cmp_cond(
+                                            *cmp_dst,
+                                            Some(*mid),
+                                            *bop,
+                                            *ty,
+                                            *a,
+                                            *b,
+                                            on_true.clone(),
+                                            on_false.clone(),
+                                        )? {
+                                            fused_count = 3;
+                                        }
                                     }
                                 }
                             }
@@ -3229,19 +3875,45 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                     }
                 }
             }
-            if fused_count == 3 {
-                s0 = it.next();
-                s1 = it.next();
-                s2 = it.next();
-            } else if fused_count == 2 {
-                s0 = s2;
-                s1 = it.next();
-                s2 = it.next();
-            } else {
+            // Fusion 5 (2-stmt): shift + ALU -> shifted-register ALU instruction
+            if fused_count == 0 {
+                if let (
+                    Statement::Assign(sh_tmp, Rvalue::Binary(sh_op, ty, src, sh_amt)),
+                    Some(Statement::Assign(dst, Rvalue::Binary(alu_op, ty2, x, y))),
+                ) = (&stmt, &s1)
+                {
+                    if self.try_emit_fused_shift_alu(
+                        *sh_tmp,
+                        *sh_op,
+                        *ty,
+                        *src,
+                        *sh_amt,
+                        *dst,
+                        *alu_op,
+                        *ty2,
+                        *x,
+                        *y,
+                    )? {
+                        fused_count = 2;
+                    }
+                }
+            }
+            if fused_count == 0 {
                 self.emit_stmt(stmt)?;
+            }
+            s0 = s1;
+            s1 = s2;
+            s2 = s3;
+            s3 = s4;
+            s4 = it.next();
+            let mut extra = if fused_count > 1 { fused_count - 1 } else { 0 };
+            while extra > 0 {
                 s0 = s1;
                 s1 = s2;
-                s2 = it.next();
+                s2 = s3;
+                s3 = s4;
+                s4 = it.next();
+                extra -= 1;
             }
         }
         Ok(())
@@ -3269,35 +3941,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 self.emit_call(dst, callee, args)
             }
             Statement::WithStorage(local, ty, inner) => {
-                let idx = self.next_storage;
-                self.next_storage += 1;
-                if idx >= self.abi.storage_slots.len() {
-                    return Err(String::from("error: WithStorage slot index out of bounds"));
-                }
-                let storage = self.abi.storage_slots[idx];
-                let cty = self.resolve_ty(ty)?;
-                let lay = layout_of(self.st.types, cty)?;
-                if storage.size != lay.size() {
-                    return Err(format!(
-                        "error: WithStorage slot size mismatch (expected {}, got {})",
-                        lay.size(),
-                        storage.size
-                    ));
-                }
-                let dst_slot = self.local_slot(local)?;
-                if !dst_slot.unused {
-                    let dst_is_gpr = matches!(dst_slot.home, LocalHome::Gpr(_))
-                        || (matches!(dst_slot.home, LocalHome::Stack)
-                            && self.is_scalar_gpr(dst_slot.ty, dst_slot.size));
-                    if dst_is_gpr {
-                        self.invalidate_fp_cache_local(local);
-                        let rd = self.dst_gpr_reg(local, XZR, XZR)?;
-                        emit_fp_rel_addr(&mut self.st.asm, rd, storage.fp_offset);
-                    } else {
-                        emit_fp_rel_addr(&mut self.st.asm, X9, storage.fp_offset);
-                        self.store_scalar_to_local(X9, local)?;
-                    }
-                }
+                self.emit_with_storage_setup(local, ty)?;
                 self.emit_body_linear(inner)
             }
             Statement::Cond(test, on_true, on_false) => {
@@ -5142,9 +5786,7 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 }
                 PassMode::Indirect => {
                     has_indirect = true;
-                    if param_abis[i].reg.is_some() {
-                        reg_count += 1;
-                    } else {
+                    if param_abis[i].reg.is_none() {
                         overflow_count += 1;
                     }
                 }
@@ -5247,28 +5889,23 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                         let buf_off = arg_buf_offs[j].unwrap();
                         emit_add_imm_u64(&mut self.st.asm, X9, SP, buf_off, X11);
                         self.store_operand_to_addr(X9, op)?;
-                        let slot_off = if p.reg.is_some() {
-                            let o = reg_tmp_base + rg_idx * 8;
-                            rg_idx += 1;
-                            o
-                        } else {
-                            let o = ov_idx * 8;
+                        if p.reg.is_none() {
+                            let slot_off = ov_idx * 8;
                             ov_idx += 1;
-                            o
-                        };
-                        if slot_off <= 32760 && (slot_off % 8) == 0 {
-                            self.st.asm.emit(Inst::Str {
-                                width: Width::W64,
-                                rt: X9,
-                                addr: MemAddr::UnsignedOffset { base: SP, offset: slot_off as u32 },
-                            });
-                        } else {
-                            emit_add_imm_u64(&mut self.st.asm, X10, SP, slot_off, X11);
-                            self.st.asm.emit(Inst::Str {
-                                width: Width::W64,
-                                rt: X9,
-                                addr: MemAddr::UnsignedOffset { base: X10, offset: 0 },
-                            });
+                            if slot_off <= 32760 && (slot_off % 8) == 0 {
+                                self.st.asm.emit(Inst::Str {
+                                    width: Width::W64,
+                                    rt: X9,
+                                    addr: MemAddr::UnsignedOffset { base: SP, offset: slot_off as u32 },
+                                });
+                            } else {
+                                emit_add_imm_u64(&mut self.st.asm, X10, SP, slot_off, X11);
+                                self.st.asm.emit(Inst::Str {
+                                    width: Width::W64,
+                                    rt: X9,
+                                    addr: MemAddr::UnsignedOffset { base: X10, offset: 0 },
+                                });
+                            }
                         }
                     }
                 }
@@ -5284,21 +5921,25 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
             while k < param_abis.len() {
                 let p = param_abis[k];
                 if let Some(r) = p.reg {
-                    let slot_off = reg_tmp_base + load_rg_idx * 8;
-                    load_rg_idx += 1;
-                    if slot_off <= 32760 && (slot_off % 8) == 0 {
-                        self.st.asm.emit(Inst::Ldr {
-                            width: Width::W64,
-                            rt: arg_reg(r),
-                            addr: MemAddr::UnsignedOffset { base: SP, offset: slot_off as u32 },
-                        });
+                    if p.mode == PassMode::Indirect {
+                        emit_add_imm_u64(&mut self.st.asm, arg_reg(r), SP, arg_buf_offs[k].unwrap(), X11);
                     } else {
-                        emit_add_imm_u64(&mut self.st.asm, X10, SP, slot_off, X11);
-                        self.st.asm.emit(Inst::Ldr {
-                            width: Width::W64,
-                            rt: arg_reg(r),
-                            addr: MemAddr::UnsignedOffset { base: X10, offset: 0 },
-                        });
+                        let slot_off = reg_tmp_base + load_rg_idx * 8;
+                        load_rg_idx += 1;
+                        if slot_off <= 32760 && (slot_off % 8) == 0 {
+                            self.st.asm.emit(Inst::Ldr {
+                                width: Width::W64,
+                                rt: arg_reg(r),
+                                addr: MemAddr::UnsignedOffset { base: SP, offset: slot_off as u32 },
+                            });
+                        } else {
+                            emit_add_imm_u64(&mut self.st.asm, X10, SP, slot_off, X11);
+                            self.st.asm.emit(Inst::Ldr {
+                                width: Width::W64,
+                                rt: arg_reg(r),
+                                addr: MemAddr::UnsignedOffset { base: X10, offset: 0 },
+                            });
+                        }
                     }
                 }
                 k += 1;
@@ -6143,6 +6784,30 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                     // AArch64 FCVTZS/FCVTZU already saturate to i64/u64 and map NaN -> 0.
                     let from_f32 = from_lay.size() == 4;
                     let dn = self.operand_in_fpr(D0, from_f32, op)?;
+                    if to_lay.size() == 8 {
+                        let dst_is_gpr = matches!(dst_slot.home, LocalHome::Gpr(_))
+                            || (matches!(dst_slot.home, LocalHome::Stack)
+                                && self.is_scalar_gpr(dst_slot.ty, dst_slot.size));
+                        if dst_is_gpr {
+                            self.invalidate_alias_dst(dst);
+                            self.invalidate_fp_cache_local(dst);
+                            let rd = self.dst_gpr_reg(dst, XZR, XZR)?;
+                            if from_f32 {
+                                if to_signed {
+                                    self.st.asm.emit(Inst::Fcvtzs32 { rd, dn });
+                                } else {
+                                    self.st.asm.emit(Inst::Fcvtzu32 { rd, dn });
+                                }
+                            } else {
+                                if to_signed {
+                                    self.st.asm.emit(Inst::Fcvtzs { rd, dn });
+                                } else {
+                                    self.st.asm.emit(Inst::Fcvtzu { rd, dn });
+                                }
+                            }
+                            return Ok(());
+                        }
+                    }
                     if from_f32 {
                         if to_signed {
                             self.st.asm.emit(Inst::Fcvtzs32 { rd: X9, dn });
@@ -6236,9 +6901,6 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
             Rvalue::Construct(ty, variant, fields) => {
                 let cty = self.resolve_ty(ty)?;
                 let lay = layout_of(self.st.types, cty)?;
-                emit_fp_rel_addr(&mut self.st.asm, X9, dst_slot.fp_offset);
-                emit_zero_inline(&mut self.st.asm, X9, lay.size());
-
                 let shape = shape_of(self.st.types, cty)
                     .map_err(|e| format!("{e} [construct size={} align={}]", lay.size(), lay.align()))?;
                 let tag = shape.tag();
@@ -6246,10 +6908,30 @@ impl<'u, 't, 's> FnCtx<'u, 't, 's> {
                 let tag_size = tag.size();
                 let tag_val = shape.tag_of_variant(variant);
                 let mut field_offs = Vec::new();
+                let mut field_ftys = Vec::new();
                 let mut fi = 0u64;
-                while let Some((off, _fty)) = shape.field(variant, fi) {
+                while let Some((off, fty)) = shape.field(variant, fi) {
                     field_offs.push(off);
+                    field_ftys.push(fty);
                     fi += 1;
+                }
+                let mut total_field_bytes = 0u64;
+                let mut fsi = 0usize;
+                while fsi < field_ftys.len() {
+                    total_field_bytes += layout_of(self.st.types, field_ftys[fsi])?.size();
+                    fsi += 1;
+                }
+                let mut n_provided_fields = 0usize;
+                let mut cit = fields.clone();
+                while let Some(_) = cit.next() {
+                    n_provided_fields += 1;
+                }
+                if tag_size > 0
+                    || total_field_bytes != lay.size()
+                    || n_provided_fields != field_offs.len()
+                {
+                    emit_fp_rel_addr(&mut self.st.asm, X9, dst_slot.fp_offset);
+                    emit_zero_inline(&mut self.st.asm, X9, lay.size());
                 }
 
                 let mut fit = fields;

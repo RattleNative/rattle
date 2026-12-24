@@ -101,6 +101,8 @@ pub struct LocalSlot {
     pub cold_only: bool,
     /// True if local is an immutable `PassMode::Indirect` parameter accessed only via `Extract`/`VariantOf`.
     pub indirect_param_ptr: bool,
+    /// True if local is a non-param assigned once and read exactly twice, both via `Extract`/`VariantOf`.
+    pub wide_temp: bool,
 }
 
 /// Complete frame and calling-convention layout for one concrete function instance.
@@ -264,6 +266,7 @@ fn scan_storage(
                     unused: false,
                     cold_only: false,
                     indirect_param_ptr: false,
+                    wide_temp: false,
                 });
                 scan_storage(inner, env, types, cursor, slots)?;
             }
@@ -405,8 +408,15 @@ pub fn body_only_exits_at_end(body: Body<'_>) -> bool {
     let mut cur = it.next();
     while let Some(stmt) = cur {
         let next = it.next();
-        if next.is_none() && matches!(stmt, Statement::Exit(0)) {
-            return true;
+        if next.is_none() {
+            match stmt {
+                Statement::Exit(0) => return true,
+                Statement::WithStorage(_, _, inner)
+                | Statement::WithWitness(_, _, _, _, inner) => {
+                    return body_only_exits_at_end(inner);
+                }
+                _ => {}
+            }
         }
         if stmt_exits_to_depth(&stmt, 0) || stmt_has_exit_ge(&stmt, 1) {
             return false;
@@ -509,11 +519,10 @@ struct UseScan {
 impl UseScan {
     fn new(n_locals: usize, n_params: usize) -> UseScan {
         let mut temp_ok = vec![true; n_locals];
-        let mut only_extracted = vec![false; n_locals];
+        let only_extracted = vec![true; n_locals];
         let mut i = 0;
         while i < n_params && i < n_locals {
             temp_ok[i] = false;
-            only_extracted[i] = true;
             i += 1;
         }
         UseScan {
@@ -826,12 +835,14 @@ impl UseScan {
                     self.record_def(dst, cur_body, w);
                 }
                 Statement::WithStorage(local, _, inner) => {
+                    let pass_skip = skip_trailing_exit && next_stmt.is_none();
                     self.record_def(local, cur_body, w);
-                    cur_body = self.scan_body_with_id(inner, cur_body, loop_depth, cold, false);
+                    cur_body = self.scan_body_with_id(inner, cur_body, loop_depth, cold, pass_skip);
                 }
                 Statement::WithWitness(op, _, _, _, inner) => {
+                    let pass_skip = skip_trailing_exit && next_stmt.is_none();
                     self.use_op(op, cur_body, w);
-                    cur_body = self.scan_body_with_id(inner, cur_body, loop_depth, cold, false);
+                    cur_body = self.scan_body_with_id(inner, cur_body, loop_depth, cold, pass_skip);
                 }
                 Statement::Cond(test, t, f) => {
                     self.use_op(test, cur_body, w);
@@ -1093,6 +1104,10 @@ pub fn compute_func_abi(
         let unused = scan.use_count[li] == 0 && !scan.disqualified[li];
         let cold_only =
             scan.hot_uses[li] == 0 && scan.use_count[li] > 0 && !scan.disqualified[li];
+        let wide_temp = li >= params.len()
+            && scan.def_count[li] == 1
+            && scan.use_count[li] == 2
+            && scan.only_extracted[li];
         locals.push(LocalSlot {
             ty: cty,
             size: sz,
@@ -1104,6 +1119,7 @@ pub fn compute_func_abi(
             unused,
             cold_only,
             indirect_param_ptr: is_indirect_ptr[li],
+            wide_temp,
         });
         li += 1;
     }
