@@ -22,7 +22,16 @@ name() {
 
 # The file of a crate's root module. A generated one is under build/.
 root() {
-  ls "${1%:*}"/src/{lib,main}.rt "build/${1%:*}/src/lib.rt" 2> /dev/null || true
+  # A library in the compiler graph can share a folder with a standalone tool.
+  local file
+  for file in "${1%:*}"/src/{lib,main}.rt "build/${1%:*}/src/lib.rt"; do
+    if [ -f "$file" ]; then
+      echo "$file"
+      return
+    fi
+  done
+  echo "no root module for $1" >&2
+  return 1
 }
 
 dependencies() {
@@ -74,11 +83,16 @@ generate_sources() {
 
 # Every stage puts this hash in the files that it writes.
 hash_compiler() {
-  local crate folders=()
+  local crate file folders=() exclude=()
   for crate in $(crates compiler/cli/rattle | grep -v cli/source-hash); do
-    folders+=("$(dirname "$(root "$crate")")")
+    file=$(root "$crate") || return
+    folders+=("${file%/*}")
+    # The sibling binary is not a source of the library in Bazel either.
+    if [[ $file == */lib.rt && -f ${file%/*}/main.rt ]]; then
+      exclude+=(! -path "${file%/*}/main.rt")
+    fi
   done
-  bazel/hash_sources.sh $(find "${folders[@]}" -name '*.rt')
+  bazel/hash_sources.sh $(find "${folders[@]}" -name '*.rt' "${exclude[@]}")
 }
 
 # The license header of a file of the model of x86, if it has one. The locks' sums leave it out, so it has only comments.
